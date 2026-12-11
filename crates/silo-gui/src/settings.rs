@@ -1088,7 +1088,7 @@ pub fn show_on_page(
                                 if response != "import" {
                                     return;
                                 }
-                                if let Err(e) = config::save(&imported) {
+                                if let Err(e) = config::replace(&imported) {
                                     eprintln!("silo: import save failed: {e}");
                                 }
                                 if let Some(app) = win.application().and_downcast::<adw::Application>() {
