@@ -139,14 +139,36 @@ pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rul
         rules.remove(at);
     }
     // a pattern has one rule
-    let before = at.map_or(rules.len(), |at| {
-        rules[..at.min(rules.len())]
+    let before = match at {
+        Some(at) => rules[..at.min(rules.len())]
             .iter()
             .filter(|r| r.pattern != new.pattern)
-            .count()
-    });
+            .count(),
+        // a new rule goes ahead of an earlier one that would catch its links,
+        // as the first matching rule wins
+        None => first_catching(rules, &new.pattern).unwrap_or(rules.len()),
+    };
     rules.retain(|r| r.pattern != new.pattern);
     rules.insert(before.min(rules.len()), new);
+}
+
+/// The place of the first rule that matches a link the pattern would match.
+fn first_catching(rules: &[Rule], pattern: &str) -> Option<usize> {
+    let pattern = pattern.to_lowercase();
+    let (domain, path) = if let Some(ext) = pattern.strip_prefix("ext:") {
+        (String::new(), format!("/x.{ext}"))
+    } else {
+        let (domain, path) = match pattern.find('/') {
+            Some(idx) => (&pattern[..idx], &pattern[idx..]),
+            None => (pattern.as_str(), "/"),
+        };
+        let path = match path.strip_suffix("/*") {
+            Some(prefix) => format!("{prefix}/x"),
+            None => path.to_string(),
+        };
+        (domain.replacen("*.", "x.", 1), path)
+    };
+    rules.iter().position(|r| url_matches(&domain, &path, &r.pattern))
 }
 
 /// Where `rule` is now: `at`, where it was listed, unless the list has changed
@@ -528,6 +550,37 @@ mod tests {
 
         assert_eq!(patterns(&rules), ["a.com", "b.com", "c.com"]);
         assert!(rules[0].browser.is_none());
+    }
+
+    #[test]
+    fn a_new_rule_goes_ahead_of_an_earlier_one_that_would_catch_its_links() {
+        let mut rules = vec![rule("b.com"), exception_rule("*.example.com"), rule("c.com")];
+
+        put_rule(&mut rules, None, rule("a.example.com"));
+        assert_eq!(patterns(&rules), ["b.com", "a.example.com", "*.example.com", "c.com"]);
+
+        let mut rules = vec![rule("a.com"), rule("github.com")];
+        put_rule(&mut rules, None, rule("github.com/gist"));
+        assert_eq!(patterns(&rules), ["a.com", "github.com/gist", "github.com"]);
+
+        let mut rules = vec![exception_rule("*.example.com"), rule("a.com")];
+        put_rule(&mut rules, None, rule("ext:pdf"));
+        put_rule(&mut rules, None, rule("*.sub.example.com"));
+        assert_eq!(patterns(&rules), ["*.sub.example.com", "*.example.com", "a.com", "ext:pdf"]);
+    }
+
+    #[test]
+    fn a_new_broad_rule_stays_behind_an_earlier_more_specific_one() {
+        let mut rules = vec![exception_rule("a.example.com"), rule("github.com/gist")];
+
+        put_rule(&mut rules, None, rule("*.example.com"));
+        put_rule(&mut rules, None, rule("github.com"));
+        put_rule(&mut rules, None, rule("github.com/gist/*"));
+
+        assert_eq!(
+            patterns(&rules),
+            ["a.example.com", "github.com/gist/*", "github.com/gist", "*.example.com", "github.com"]
+        );
     }
 
     #[test]
