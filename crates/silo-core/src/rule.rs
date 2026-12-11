@@ -124,6 +124,22 @@ pub fn destination(
     config.fallback_browser.as_ref().and_then(find)
 }
 
+/// Saves `new` where the rule called `replacing` is, or the one with the same
+/// pattern, as the order of rules is their priority. Otherwise adds it last.
+pub fn put_rule(rules: &mut Vec<Rule>, replacing: Option<&str>, new: Rule) {
+    let old = replacing.unwrap_or(&new.pattern);
+    let at = rules
+        .iter()
+        .position(|r| r.pattern == old)
+        .or_else(|| rules.iter().position(|r| r.pattern == new.pattern));
+    // a pattern has one rule
+    let before = at.map_or(rules.len(), |at| {
+        rules[..at].iter().filter(|r| r.pattern != new.pattern).count()
+    });
+    rules.retain(|r| r.pattern != old && r.pattern != new.pattern);
+    rules.insert(before.min(rules.len()), new);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +448,41 @@ mod tests {
         assert_eq!(goes_to(&config, "ruled.example"), Some("b".to_string()));
         config.fallback_browser = None;
         assert_eq!(goes_to(&config, "ruled.example"), None);
+    }
+
+    // -- saving a rule --
+
+    fn patterns(rules: &[Rule]) -> Vec<&str> {
+        rules.iter().map(|r| r.pattern.as_str()).collect()
+    }
+
+    #[test]
+    fn an_edited_rule_keeps_its_place() {
+        let mut rules = vec![rule("a.com"), rule("b.com"), rule("c.com")];
+
+        put_rule(&mut rules, Some("b.com"), exception_rule("b.com"));
+
+        assert_eq!(patterns(&rules), ["a.com", "b.com", "c.com"]);
+        assert!(rules[1].browser.is_none());
+    }
+
+    #[test]
+    fn a_renamed_rule_keeps_its_place_and_replaces_any_with_the_new_pattern() {
+        let mut rules = vec![rule("a.com"), rule("b.com"), rule("c.com")];
+
+        put_rule(&mut rules, Some("b.com"), rule("a.com"));
+
+        assert_eq!(patterns(&rules), ["a.com", "c.com"]);
+    }
+
+    #[test]
+    fn a_new_rule_goes_last_unless_its_pattern_already_has_one() {
+        let mut rules = vec![rule("a.com"), rule("b.com")];
+
+        put_rule(&mut rules, None, rule("c.com"));
+        put_rule(&mut rules, None, exception_rule("a.com"));
+
+        assert_eq!(patterns(&rules), ["a.com", "b.com", "c.com"]);
+        assert!(rules[0].browser.is_none());
     }
 }

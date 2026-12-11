@@ -282,14 +282,11 @@ fn show_add_rule_dialog(
 
         let mut config = config::load();
 
-        // Remove old rule if editing
-        if let Some(ref old) = old_pattern {
-            config.rules.retain(|r| r.pattern != *old);
-        }
-        // Remove any existing rule for this pattern
-        config.rules.retain(|r| r.pattern != pattern);
-
-        config.rules.push(Rule { pattern, browser });
+        silo_core::rule::put_rule(
+            &mut config.rules,
+            old_pattern.as_deref(),
+            Rule { pattern, browser },
+        );
 
         if let Err(e) = config::save(&config) {
             eprintln!("silo: failed to save config: {e}");

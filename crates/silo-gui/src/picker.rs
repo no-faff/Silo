@@ -408,8 +408,7 @@ fn save_rule(
             args: entry.profile_args.clone(),
         }),
     };
-    config.rules.retain(|r| r.pattern != pattern);
-    config.rules.push(new_rule);
+    silo_core::rule::put_rule(&mut config.rules, None, new_rule);
 
     if let Err(e) = config::save(&config) {
         eprintln!("silo: failed to save config: {e}");
