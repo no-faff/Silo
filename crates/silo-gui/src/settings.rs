@@ -622,59 +622,56 @@ pub fn show_on_page(
         btn.set_sensitive(false);
         btn.set_label("Setting up, please wait...");
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            tx.send(silo_core::register::set_default_browser()).ok();
-        });
-
         let setup_group = setup_group_ref.clone();
         let btn_ref = btn.clone();
         let win = window_for_setup.clone();
         let app = app_ref.clone();
-        let started = std::time::Instant::now();
-        gtk::glib::idle_add_local(move || {
-            if started.elapsed() > std::time::Duration::from_secs(30) {
+
+        let timed_out = {
+            let (setup_group, btn_ref) = (setup_group.clone(), btn_ref.clone());
+            move || {
                 eprintln!("silo: xdg-settings timed out after 30 seconds");
                 btn_ref.set_label("Set as default browser");
                 btn_ref.set_sensitive(true);
                 setup_group.set_description(Some(
                     "Registration timed out. xdg-settings did not respond within 30 seconds. Try again or set the default browser manually in your system settings.",
                 ));
-                return gtk::glib::ControlFlow::Break;
             }
+        };
+        let timed_out_again = timed_out.clone();
 
-            match rx.try_recv() {
-                Ok(result) => {
-                    match result {
-                        Ok(previous) => {
-                            let mut config = config::load();
-                            if previous.is_some() {
-                                config.previous_default_browser = previous;
-                            }
-                            if !crate::app::save_config(&config) {
-                                // keep the window, so the message stays on screen
-                                btn_ref.set_label("Set as default browser");
-                                btn_ref.set_sensitive(true);
-                                return gtk::glib::ControlFlow::Break;
-                            }
-                            // Reopen settings - it'll show the "all set" state
-                            win.destroy();
-                            let config = config::load();
-                            let browsers = silo_core::browser::discover_with_config(&config);
-                            show_on_page(&app, &config, &browsers, Some("welcome"));
-                        }
-                        Err(e) => {
-                            eprintln!("silo: {e}");
-                            btn_ref.set_label("Set as default browser");
-                            btn_ref.set_sensitive(true);
-                            setup_group.set_description(Some(&format!("Registration failed: {e}. Try again.")));
-                        }
-                    }
-                    gtk::glib::ControlFlow::Break
+        // The browser Silo replaces is saved before it is replaced, so that
+        // a settings file that cannot be saved never leaves the system default
+        // changed with no record of what it was.
+        when_done(std::time::Duration::from_secs(30), silo_core::register::previous_default_browser, timed_out, move |previous| {
+            if let Some(previous) = previous {
+                let mut config = config::load();
+                config.previous_default_browser = Some(previous);
+                if !crate::app::save_config(&config) {
+                    // keep the window, so the message stays on screen
+                    btn_ref.set_label("Set as default browser");
+                    btn_ref.set_sensitive(true);
+                    return;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-                Err(_) => gtk::glib::ControlFlow::Break,
             }
+            let (setup_group, btn_ref) = (setup_group.clone(), btn_ref.clone());
+            when_done(std::time::Duration::from_secs(30), silo_core::register::set_default_browser, timed_out_again, move |result| {
+                match result {
+                    Ok(()) => {
+                        // Reopen settings - it'll show the "all set" state
+                        win.destroy();
+                        let config = config::load();
+                        let browsers = silo_core::browser::discover_with_config(&config);
+                        show_on_page(&app, &config, &browsers, Some("welcome"));
+                    }
+                    Err(e) => {
+                        eprintln!("silo: {e}");
+                        btn_ref.set_label("Set as default browser");
+                        btn_ref.set_sensitive(true);
+                        setup_group.set_description(Some(&format!("Registration failed: {e}. Try again.")));
+                    }
+                }
+            });
         });
     });
 
@@ -1545,4 +1542,38 @@ pub fn show_on_page(
     window.present();
 
     window
+}
+
+/// Runs `work` on another thread and `done` on this one with its result, once
+/// it has finished. `timed_out` runs instead if it takes longer than `limit`.
+fn when_done<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+    timed_out: impl FnOnce() + 'static,
+    done: impl FnOnce(T) + 'static,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(work()).ok();
+    });
+    let started = std::time::Instant::now();
+    let mut callbacks = Some((timed_out, done));
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+        match rx.try_recv() {
+            Ok(result) => {
+                if let Some((_, done)) = callbacks.take() {
+                    done(result);
+                }
+                gtk::glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() > limit => {
+                if let Some((timed_out, _)) = callbacks.take() {
+                    timed_out();
+                }
+                gtk::glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+            Err(_) => gtk::glib::ControlFlow::Break,
+        }
+    });
 }
