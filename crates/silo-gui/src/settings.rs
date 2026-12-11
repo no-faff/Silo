@@ -522,8 +522,19 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
     dialog.present(Some(window));
 }
 
+/// Brings the open Settings window forward, if there is one.
+pub fn present_open(app: &adw::Application) -> Option<adw::PreferencesWindow> {
+    let open = app
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<adw::PreferencesWindow>().ok())?;
+    open.present();
+    Some(open)
+}
+
+/// Shows Settings, or brings the open Settings window forward if there is one.
 pub fn show(app: &adw::Application, config: &Config, browsers: &[BrowserEntry]) -> adw::PreferencesWindow {
-    show_on_page(app, config, browsers, None)
+    present_open(app).unwrap_or_else(|| show_on_page(app, config, browsers, None))
 }
 
 pub fn show_on_page(

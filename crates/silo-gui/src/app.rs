@@ -95,6 +95,9 @@ fn show_settings_or_first_run(app: &adw::Application, then_url: Option<String>) 
         return;
     }
 
+    if crate::settings::present_open(app).is_some() {
+        return;
+    }
     let (config, browsers) = load_config_and_browsers();
     crate::settings::show(app, &config, &browsers);
 }

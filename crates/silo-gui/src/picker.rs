@@ -83,6 +83,9 @@ pub fn show(
 
     let app_for_settings = app.clone();
     settings_btn.connect_clicked(move |_| {
+        if crate::settings::present_open(&app_for_settings).is_some() {
+            return;
+        }
         let config = config::load();
         let browsers = silo_core::browser::discover_with_config(&config);
         crate::settings::show(&app_for_settings, &config, &browsers);
