@@ -260,6 +260,7 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
 
     let pattern_row = adw::EntryRow::builder()
         .title("Pattern")
+        .activates_default(true)
         .build();
     pattern_row.set_text(
         existing.map(|r| r.pattern.as_str()).unwrap_or("")
@@ -321,6 +322,12 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     dialog.add_responses(&[("cancel", "Cancel"), (save_id, save_label)]);
     dialog.set_response_appearance(save_id, adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some(save_id));
+    // Enter in a field presses Add, so Add waits for something to add
+    dialog.set_response_enabled(save_id, !pattern_row.text().trim().is_empty());
+    let dialog_for_pattern = dialog.clone();
+    pattern_row.connect_changed(move |row| {
+        dialog_for_pattern.set_response_enabled(save_id, !row.text().trim().is_empty());
+    });
 
     let pattern_ref = pattern_row.clone();
     let browser_ref = browser_row.clone();
@@ -373,10 +380,12 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
 fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
     let name_row = adw::EntryRow::builder()
         .title("Name")
+        .activates_default(true)
         .build();
 
     let command_row = adw::EntryRow::builder()
         .title("Command")
+        .activates_default(true)
         .build();
 
     let browse_btn = gtk::Button::builder()
@@ -423,6 +432,7 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
 
     let args_row = adw::EntryRow::builder()
         .title("Arguments (optional)")
+        .activates_default(true)
         .build();
 
     let hint = gtk::Label::builder()
@@ -456,6 +466,19 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
     dialog.add_responses(&[("cancel", "Cancel"), ("add", "Add")]);
     dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("add"));
+    // Enter in a field presses Add, so Add waits for a name and a command
+    dialog.set_response_enabled("add", false);
+    let update_add = {
+        let dialog = dialog.clone();
+        let name_row = name_row.clone();
+        let command_row = command_row.clone();
+        move |_: &adw::EntryRow| {
+            let filled = !name_row.text().trim().is_empty() && !command_row.text().trim().is_empty();
+            dialog.set_response_enabled("add", filled);
+        }
+    };
+    name_row.connect_changed(update_add.clone());
+    command_row.connect_changed(update_add);
 
     let name_ref = name_row.clone();
     let command_ref = command_row.clone();
