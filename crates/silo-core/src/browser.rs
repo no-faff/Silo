@@ -353,7 +353,8 @@ pub fn with_names_and_custom(
     detected
 }
 
-fn apply_names(entries: &mut [BrowserEntry], config: &crate::config::Config) {
+/// Gives entries the names chosen for them.
+pub fn apply_names(entries: &mut [BrowserEntry], config: &crate::config::Config) {
     for entry in entries {
         if let Some(ov) = config
             .browser_overrides

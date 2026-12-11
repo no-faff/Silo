@@ -603,6 +603,7 @@ pub fn show_on_page(
 
     let all_browsers = {
         let mut b = silo_core::browser::discover();
+        silo_core::browser::apply_names(&mut b, config);
         // Apply same ordering as the picker so the settings list matches
         if !config.browser_order.is_empty() {
             b.sort_by_key(|e| e.order_in(&config.browser_order));
