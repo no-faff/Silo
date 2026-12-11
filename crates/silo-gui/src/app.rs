@@ -73,13 +73,18 @@ fn on_command_line(
     gtk::glib::ExitCode::SUCCESS
 }
 
-/// The config and the browsers as the picker lists them, with settings saved by
-/// an earlier version brought up to date.
-pub fn load_config_and_browsers() -> (Config, Vec<BrowserEntry>) {
-    let (config, detected) = silo_core::migrate::load_and_detect(
+/// The config and every browser found, with settings saved by an earlier
+/// version brought up to date.
+fn load_config_and_detect() -> (Config, Vec<BrowserEntry>) {
+    silo_core::migrate::load_and_detect(
         &silo_core::config::config_path(),
         silo_core::browser::discover,
-    );
+    )
+}
+
+/// The same, with the browsers as the picker lists them.
+pub fn load_config_and_browsers() -> (Config, Vec<BrowserEntry>) {
+    let (config, detected) = load_config_and_detect();
     let browsers = silo_core::browser::with_config(detected, &config);
     (config, browsers)
 }
@@ -116,22 +121,10 @@ fn handle_url(app: &adw::Application, url: &str) {
         return;
     }
 
-    let (config, browsers) = load_config_and_browsers();
-
-    if browsers.is_empty() {
-        show_error_dialog(app, "No browsers found", "Install a browser and try again.");
-        return;
-    }
+    let (config, detected) = load_config_and_detect();
 
     // Use the unwrapped URL for launching
     let launch_url = &processed.final_url;
-
-    if browsers.len() == 1 {
-        if let Err(e) = silo_core::launcher::launch(&browsers[0], launch_url) {
-            eprintln!("silo: {e}");
-        }
-        return;
-    }
 
     // For file URLs, derive heading, hint and rule pattern from the file path
     let (heading, hint, rule_pattern, rule_domain) = if is_file_url {
@@ -150,40 +143,29 @@ fn handle_url(app: &adw::Application, url: &str) {
         (Some(domain.clone()), None, None, domain)
     };
 
-    // Check rules (unless suspended)
-    if !config.rules_suspended
-        && let Some(rule) = silo_core::rule::find_matching_rule(&config.rules, &rule_domain, &processed.path) {
-            match &rule.browser {
-                Some(browser) => {
-                    // Normal rule: launch matching browser
-                    if let Some(entry) = browsers
-                        .iter()
-                        .find(|b| b.answers_to(&browser.desktop_file, browser.args.as_deref()))
-                    {
-                        if let Err(e) = silo_core::launcher::launch(entry, launch_url) {
-                            eprintln!("silo: {e}");
-                        }
-                        return;
-                    }
-                    // Browser not found (stale rule), fall through to picker
-                }
-                None => {
-                    // Exception rule: always show picker (fall through)
-                }
-            }
+    // A rule or the fallback opens its browser even if the picker hides it
+    if let Some(entry) =
+        silo_core::rule::destination(&config, &detected, &rule_domain, &processed.path)
+    {
+        if let Err(e) = silo_core::launcher::launch(&entry, launch_url) {
+            eprintln!("silo: {e}");
         }
+        return;
+    }
 
-    if !config.always_ask
-        && let Some(ref fallback) = config.fallback_browser
-            && let Some(entry) = browsers
-                .iter()
-                .find(|b| b.answers_to(&fallback.desktop_file, fallback.args.as_deref()))
-            {
-                if let Err(e) = silo_core::launcher::launch(entry, launch_url) {
-                    eprintln!("silo: {e}");
-                }
-                return;
-            }
+    let browsers = silo_core::browser::with_config(detected, &config);
+
+    if browsers.is_empty() {
+        show_error_dialog(app, "No browsers found", "Install a browser and try again.");
+        return;
+    }
+
+    if browsers.len() == 1 {
+        if let Err(e) = silo_core::launcher::launch(&browsers[0], launch_url) {
+            eprintln!("silo: {e}");
+        }
+        return;
+    }
 
     crate::picker::show(app, launch_url, heading.as_deref(), hint.as_deref(), &browsers, &config, processed.was_redirected, processed.office_doc, rule_pattern.as_deref());
 }

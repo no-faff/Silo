@@ -820,8 +820,17 @@ pub fn show_on_page(
         .title("When no rule matches")
         .build();
 
+    // the saved fallback is listed even if it is hidden
+    let fallback = config.fallback_browser.as_ref().filter(|_| !config.always_ask);
+    let all_browsers = silo_core::browser::with_names_and_custom(
+        silo_core::browser::discover(),
+        config,
+    );
+    let (browsers_for_unmatched, fallback_at) =
+        silo_core::browser::rule_choices(browsers, &all_browsers, fallback);
+
     let unmatched_names: Vec<String> = std::iter::once("Show the picker".to_string())
-        .chain(browsers.iter().map(|b| b.display_name.clone()))
+        .chain(browsers_for_unmatched.iter().map(|b| b.display_name.clone()))
         .collect();
     let unmatched_model = gtk::StringList::new(
         &unmatched_names
@@ -831,16 +840,10 @@ pub fn show_on_page(
     );
     unmatched_row.set_model(Some(&unmatched_model));
 
-    if !config.always_ask
-        && let Some(ref fb) = config.fallback_browser
-            && let Some(pos) = browsers
-                .iter()
-                .position(|b| b.answers_to(&fb.desktop_file, fb.args.as_deref()))
-            {
-                unmatched_row.set_selected(pos as u32 + 1);
-            }
+    if let Some(at) = fallback_at {
+        unmatched_row.set_selected(at as u32 + 1);
+    }
 
-    let browsers_for_unmatched = browsers.to_vec();
     unmatched_row.connect_selected_notify(move |row| {
         let mut config = config::load();
         let selected = row.selected();

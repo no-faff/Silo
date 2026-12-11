@@ -1,4 +1,4 @@
-use crate::config::Rule;
+use crate::config::{BrowserRef, Config, Rule};
 use crate::browser::BrowserEntry;
 
 /// Finds the first rule whose pattern matches the given domain and path.
@@ -89,10 +89,39 @@ pub fn find_stale_rules<'a>(rules: &'a [Rule], browsers: &[BrowserEntry]) -> Vec
         .collect()
 }
 
+/// Where a link goes without asking: the browser of the rule it matches, or
+/// the fallback. `detected` is every browser found, hidden ones included, as
+/// hiding one only takes it out of the picker.
+pub fn destination(
+    config: &Config,
+    detected: &[BrowserEntry],
+    domain: &str,
+    path: &str,
+) -> Option<BrowserEntry> {
+    let all = crate::browser::with_names_and_custom(detected.to_vec(), config);
+    let find = |wanted: &BrowserRef| {
+        all.iter()
+            .find(|b| b.answers_to(&wanted.desktop_file, wanted.args.as_deref()))
+            .cloned()
+    };
+
+    if !config.rules_suspended
+        && let Some(rule) = find_matching_rule(&config.rules, domain, path)
+        && let Some(ref browser) = rule.browser
+        && let Some(entry) = find(browser)
+    {
+        return Some(entry);
+    }
+
+    if config.always_ask {
+        return None;
+    }
+    config.fallback_browser.as_ref().and_then(find)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BrowserRef;
 
     fn rule(pattern: &str) -> Rule {
         Rule {
@@ -293,5 +322,95 @@ mod tests {
         let rules = vec![rule("ext:html")];
         assert!(find_matching_rule(&rules, "", "/home/fred/test.html").is_some());
         assert!(find_matching_rule(&rules, "", "/home/fred/test.txt").is_none());
+    }
+
+    // -- where a link goes --
+
+    fn found(args: &str) -> BrowserEntry {
+        BrowserEntry {
+            desktop_file: "firefox.desktop".to_string(),
+            display_name: args.to_string(),
+            icon: "firefox".to_string(),
+            profile_args: Some(args.to_string()),
+            exec: "firefox %u".to_string(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        }
+    }
+
+    fn target(args: &str) -> BrowserRef {
+        BrowserRef {
+            desktop_file: "firefox.desktop".to_string(),
+            args: Some(args.to_string()),
+        }
+    }
+
+    fn hiding_a_and_b() -> Config {
+        let hidden = |args: &str| crate::config::BrowserOverride {
+            desktop_file: "firefox.desktop".to_string(),
+            profile_args: Some(args.to_string()),
+            display_name: None,
+            hidden: true,
+        };
+        Config {
+            rules: vec![Rule {
+                pattern: "ruled.example".to_string(),
+                browser: Some(target("a")),
+            }],
+            fallback_browser: Some(target("b")),
+            browser_overrides: vec![hidden("a"), hidden("b")],
+            ..Config::default()
+        }
+    }
+
+    fn goes_to(config: &Config, domain: &str) -> Option<String> {
+        let detected = [found("a"), found("b"), found("c")];
+        destination(config, &detected, domain, "/").map(|e| e.display_name)
+    }
+
+    #[test]
+    fn a_rule_and_the_fallback_open_a_hidden_browser() {
+        let config = hiding_a_and_b();
+        assert_eq!(goes_to(&config, "ruled.example"), Some("a".to_string()));
+        assert_eq!(goes_to(&config, "other.example"), Some("b".to_string()));
+    }
+
+    #[test]
+    fn a_rule_opens_a_browser_added_by_hand() {
+        let config = Config {
+            rules: vec![Rule {
+                pattern: "ruled.example".to_string(),
+                browser: Some(BrowserRef {
+                    desktop_file: "custom:Helium".to_string(),
+                    args: None,
+                }),
+            }],
+            custom_browsers: vec![crate::config::CustomBrowser {
+                name: "Helium".to_string(),
+                command: "/opt/helium".to_string(),
+                args: None,
+            }],
+            ..Config::default()
+        };
+        assert_eq!(goes_to(&config, "ruled.example"), Some("Helium".to_string()));
+    }
+
+    #[test]
+    fn suspended_rules_and_always_ask_are_honoured() {
+        let mut config = hiding_a_and_b();
+        config.rules_suspended = true;
+        assert_eq!(goes_to(&config, "ruled.example"), Some("b".to_string()));
+        config.always_ask = true;
+        assert_eq!(goes_to(&config, "ruled.example"), None);
+    }
+
+    #[test]
+    fn a_rule_whose_browser_is_gone_leaves_the_fallback() {
+        let mut config = hiding_a_and_b();
+        config.rules[0].browser = Some(target("gone"));
+        assert_eq!(goes_to(&config, "ruled.example"), Some("b".to_string()));
+        config.fallback_browser = None;
+        assert_eq!(goes_to(&config, "ruled.example"), None);
     }
 }
