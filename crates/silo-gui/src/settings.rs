@@ -374,6 +374,7 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
         });
     });
 
+    dialog.set_focus(Some(&pattern_row));
     dialog.present(Some(&rules.window));
 }
 
