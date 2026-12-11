@@ -1,7 +1,9 @@
 use adw::prelude::*;
 use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config, Rule};
+use std::cell::RefCell;
 use std::ffi::OsString;
+use std::rc::Rc;
 
 static CSS_INIT: std::sync::Once = std::sync::Once::new();
 
@@ -251,12 +253,7 @@ pub fn show(
             save_window_size(&window_ref);
 
             if let Err(e) = silo_core::launcher::launch(entry, &url_clone) {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Failed to open browser")
-                    .body(&e)
-                    .build();
-                dialog.add_responses(&[("close", "Dismiss")]);
-                dialog.present(Some(&window_ref));
+                show_launch_error(&window_ref, &e);
                 return;
             }
 
@@ -275,12 +272,7 @@ pub fn show(
             save_window_size(&win_for_btn);
 
             if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Failed to open browser")
-                    .body(&e)
-                    .build();
-                dialog.add_responses(&[("close", "Dismiss")]);
-                dialog.present(Some(&win_for_btn));
+                show_launch_error(&win_for_btn, &e);
                 return;
             }
             win_for_btn.close();
@@ -289,32 +281,58 @@ pub fn show(
 
     // -- wire up "Always" buttons --
 
+    // The browser and link chosen with "Always" while Silo could not save the
+    // rule. They wait for the message to be closed, and open once, whichever
+    // way the picker goes: a second link destroys it without a response.
+    // Destroying a window does not emit its destroy signal while anything
+    // still holds the window, but it always unrealizes it.
+    let waiting: Rc<RefCell<Option<(BrowserEntry, String)>>> = Rc::new(RefCell::new(None));
+    {
+        let waiting = waiting.clone();
+        window.connect_unrealize(move |_| {
+            let Some((entry, url)) = waiting.borrow_mut().take() else {
+                return;
+            };
+            if let Err(e) = silo_core::launcher::launch(&entry, &url)
+                && let Some(app) = gtk::gio::Application::default()
+                    .and_then(|a| a.downcast::<adw::Application>().ok())
+            {
+                crate::app::show_error_dialog(&app, "Failed to open browser", &e);
+            }
+        });
+    }
+
     for (i, btn) in always_buttons.into_iter().enumerate() {
         let entry = browsers[i].clone();
         let url_for_btn = url.clone();
         let pattern_for_btn = rule_pattern_str.clone();
         let win_for_btn = window.clone();
+        let waiting = waiting.clone();
 
         btn.connect_clicked(move |_| {
+            // a message about the last choice is still on screen
+            if waiting.borrow().is_some() {
+                return;
+            }
             // Save the rule first and say if it could not be: the browser
             // opening takes the picker's focus, and the picker closes with it.
             if let Err(e) = save_rule(&pattern_for_btn, &entry, &win_for_btn) {
-                let (entry, url, win) = (entry.clone(), url_for_btn.clone(), win_for_btn.clone());
+                *waiting.borrow_mut() = Some((entry.clone(), url_for_btn.clone()));
+                let waiting = waiting.clone();
+                let win = win_for_btn.clone();
                 crate::app::show_save_error(Some(win_for_btn.upcast_ref()), &e, move || {
-                    if let Err(e) = silo_core::launcher::launch(&entry, &url) {
-                        eprintln!("silo: {e}");
+                    let Some((entry, url)) = waiting.borrow_mut().take() else {
+                        return;
+                    };
+                    match silo_core::launcher::launch(&entry, &url) {
+                        Ok(()) => win.close(),
+                        Err(e) => show_launch_error(&win, &e),
                     }
-                    win.close();
                 });
                 return;
             }
             if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Failed to open browser")
-                    .body(&e)
-                    .build();
-                dialog.add_responses(&[("close", "Dismiss")]);
-                dialog.present(Some(&win_for_btn));
+                show_launch_error(&win_for_btn, &e);
                 return;
             }
             win_for_btn.close();
@@ -353,12 +371,7 @@ pub fn show(
                 save_window_size(&window_for_keys);
 
                 if let Err(e) = silo_core::launcher::launch(entry, &url_for_keys) {
-                    let dialog = adw::AlertDialog::builder()
-                        .heading("Failed to open browser")
-                        .body(&e)
-                        .build();
-                    dialog.add_responses(&[("close", "Dismiss")]);
-                    dialog.present(Some(&window_for_keys));
+                    show_launch_error(&window_for_keys, &e);
                     return gtk::glib::Propagation::Stop;
                 }
 
@@ -401,6 +414,16 @@ pub fn show(
     }
 
     window
+}
+
+/// Says the browser did not start, over the picker, which stays open.
+fn show_launch_error(window: &adw::ApplicationWindow, error: &str) {
+    let dialog = adw::AlertDialog::builder()
+        .heading("Failed to open browser")
+        .body(error)
+        .build();
+    dialog.add_responses(&[("close", "Dismiss")]);
+    dialog.present(Some(window));
 }
 
 fn save_window_size(window: &adw::ApplicationWindow) {
