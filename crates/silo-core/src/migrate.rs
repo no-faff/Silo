@@ -37,13 +37,71 @@ fn successor<'a>(
     desktop_file: &str,
     args: Option<&str>,
 ) -> Option<&'a BrowserEntry> {
-    browsers
-        .iter()
-        .filter(|b| b.desktop_file == desktop_file && !b.partial)
+    let own = || browsers.iter().filter(|b| b.desktop_file == desktop_file && !b.partial);
+    own()
         .find(|b| match args {
             Some(args) => b.old_args.iter().any(|old| old == args),
             None => b.default_profile,
         })
+        .or_else(|| args.and_then(|args| moved_to(own(), args)))
+}
+
+/// The folder in `--profile <folder>` args.
+fn profile_folder(args: &str) -> Option<std::path::PathBuf> {
+    match shlex::split(args)?.as_slice() {
+        [flag, folder] if flag == "--profile" => Some(folder.into()),
+        _ => None,
+    }
+}
+
+/// Whether the folder and the folder it was in are certainly not there. A
+/// profile on a drive that is not mounted, or in a folder that cannot be read,
+/// is not gone, and a profile deleted from a folder that is still there has
+/// not moved.
+fn is_gone(folder: &Path) -> bool {
+    let missing = |p: &Path| matches!(std::fs::exists(p), Ok(false));
+    missing(folder) && folder.parent().is_none_or(missing)
+}
+
+/// Prints a line to stderr once in a run, as a link is checked more than once.
+fn say_once(line: String) {
+    use std::sync::Mutex;
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if let Ok(mut said) = SAID.lock()
+        && !said.contains(&line)
+    {
+        eprintln!("{line}");
+        said.push(line);
+    }
+}
+
+/// The entry for a profile folder that has moved, such as when the browser's
+/// folder went from `~/.mozilla/firefox` to `~/.config/mozilla/firefox`.
+/// Firefox keeps a profile's folder name when its folder moves, so the entry
+/// is the one profile of this browser with that name. A folder that is still
+/// there, an entry already listed under the saved args, or more than one
+/// profile with the name, leaves the reference as it is.
+fn moved_to<'a>(
+    mut own: impl Iterator<Item = &'a BrowserEntry> + Clone,
+    args: &str,
+) -> Option<&'a BrowserEntry> {
+    let folder = profile_folder(args)?;
+    let name = folder.file_name()?;
+    if own.clone().any(|b| b.profile_args.as_deref() == Some(args)) || !is_gone(&folder) {
+        return None;
+    }
+    let mut same_name = own.by_ref().filter(|b| {
+        b.profile_args.as_deref().and_then(profile_folder).is_some_and(|f| f.file_name() == Some(name))
+    });
+    let found = same_name.next()?;
+    if same_name.next().is_some() {
+        say_once(format!(
+            "silo: the profile folder {} has gone and more than one profile has that name, so settings for it stay as they are",
+            folder.display()
+        ));
+        return None;
+    }
+    Some(found)
 }
 
 /// Whether a reference with no args stood for a browser that is now listed
@@ -226,6 +284,84 @@ mod tests {
         assert_eq!(config.fallback_browser, Some(browser(FF, Some(THREE))));
         assert_eq!(config.rules[0], rule("a.com", FF, Some(ONE)));
         assert_eq!(config.rules[1], rule("b.com", FF, Some(ONE)));
+    }
+
+    #[test]
+    fn settings_follow_a_profile_folder_that_has_moved() {
+        let old = "--profile '/home/x/.mozilla/firefox/bb.Profile 1'";
+        let mut config = Config {
+            fallback_browser: Some(browser(FF, Some(&old))),
+            rules: vec![rule("a.com", FF, Some(&old))],
+            browser_order: vec![browser(FF, Some(&old))],
+            browser_overrides: vec![over(Some(&old), Some("Work"), true)],
+            ..Config::default()
+        };
+
+        assert!(migrate(&mut config, &detected()));
+
+        assert_eq!(config.fallback_browser, Some(browser(FF, Some(TWO))));
+        assert_eq!(config.rules[0], rule("a.com", FF, Some(TWO)));
+        assert_eq!(config.browser_order, [browser(FF, Some(TWO))]);
+        assert_eq!(config.browser_overrides, [over(Some(TWO), Some("Work"), true)]);
+    }
+
+    #[test]
+    fn a_folder_that_has_not_moved_is_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let there = dir.path().join("aa.default-release");
+        std::fs::create_dir(&there).unwrap();
+        let args = format!("--profile {}", there.display());
+        let mut config = Config {
+            rules: vec![rule("a.com", FF, Some(&args))],
+            ..Config::default()
+        };
+
+        assert!(!migrate(&mut config, &detected()));
+
+        assert_eq!(config.rules[0], rule("a.com", FF, Some(&args)));
+    }
+
+    #[test]
+    fn a_folder_deleted_from_a_folder_that_is_there_has_not_moved() {
+        let dir = TempDir::new().unwrap();
+        let args = format!("--profile {}/aa.default-release", dir.path().display());
+        let mut config = Config {
+            rules: vec![rule("a.com", FF, Some(&args))],
+            ..Config::default()
+        };
+
+        assert!(!migrate(&mut config, &detected()));
+
+        assert_eq!(config.rules[0], rule("a.com", FF, Some(&args)));
+    }
+
+    #[test]
+    fn two_profiles_with_one_folder_name_leave_the_old_reference_alone() {
+        let mut browsers = detected();
+        browsers.push(entry(FF, Some("--profile /g/aa.default-release"), &[], false));
+        let old = "--profile /home/x/.mozilla/firefox/aa.default-release";
+        let mut config = Config {
+            rules: vec![rule("a.com", FF, Some(old))],
+            ..Config::default()
+        };
+
+        assert!(!migrate(&mut config, &browsers));
+
+        assert_eq!(config.rules[0], rule("a.com", FF, Some(old)));
+    }
+
+    #[test]
+    fn a_moved_folder_is_not_matched_to_another_browser() {
+        let old = "--profile /home/x/.mozilla/firefox/aa.default-release";
+        let mut browsers = detected();
+        browsers.retain(|b| b.desktop_file != FF);
+        browsers.push(entry("floorp.desktop", Some(ONE), &[], false));
+        let mut config = Config {
+            rules: vec![rule("a.com", FF, Some(old))],
+            ..Config::default()
+        };
+
+        assert!(!migrate(&mut config, &browsers));
     }
 
     #[test]

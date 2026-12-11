@@ -334,7 +334,12 @@ pub fn detect(desktop_id: &str, exec: &str, places: &Places) -> Vec<Profile> {
             let database = root.join("Profile Groups").join(format!("{id}.sqlite"));
             match read_group(&database, &root) {
                 Ok(rows) if !rows.is_empty() => {
-                    // where the group's first row is listed, now or already
+                    // where the group's first row is listed, now or already.
+                    // The saved `-P` names and the default flag go to that
+                    // row, the group's original profile, and not to the row
+                    // the section's Path names now: Firefox moves Path to
+                    // whichever profile of the group was used last, so it is
+                    // not a stable key.
                     let mut first = None;
                     for (name, dir) in rows {
                         let at = found.iter().position(|p| p.dir == dir).unwrap_or_else(|| {
