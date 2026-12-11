@@ -1,8 +1,18 @@
 use adw::prelude::*;
 use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config, Rule};
+use std::ffi::OsString;
 
 static CSS_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Hyprland and Sway give focus to whatever window is under the mouse, so
+/// losing focus there does not mean the picker was left behind. Each sets its
+/// own variable in the session it runs.
+fn focus_follows_mouse(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"]
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
 
 fn load_picker_css() {
     CSS_INIT.call_once(|| {
@@ -354,10 +364,12 @@ pub fn show(
     // FOCUSED state rather than the window's is-active property: dragging
     // a resize edge clears is-active for the length of the drag while the
     // toplevel keeps FOCUSED, so is-active would close the picker the
-    // moment its edge is grabbed.
-    if let Some(toplevel) = window
-        .surface()
-        .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
+    // moment its edge is grabbed. Not done where focus follows the mouse: the
+    // picker would close as soon as the pointer left it.
+    if !focus_follows_mouse(|name| std::env::var_os(name))
+        && let Some(toplevel) = window
+            .surface()
+            .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
     {
         let window_for_focus = window.clone();
         let had_focus = std::cell::Cell::new(false);
@@ -412,5 +424,35 @@ fn save_rule(
 
     if let Err(e) = config::save(&config) {
         eprintln!("silo: failed to save config: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn hyprland_and_sway_move_focus_with_the_mouse() {
+        let hyprland = [("HYPRLAND_INSTANCE_SIGNATURE", "abc_1")];
+        assert!(focus_follows_mouse(env(&hyprland)));
+        let sway = [("SWAYSOCK", "/run/user/1000/sway-ipc.sock")];
+        assert!(focus_follows_mouse(env(&sway)));
+    }
+
+    #[test]
+    fn other_desktops_do_not() {
+        let gnome = [("XDG_CURRENT_DESKTOP", "GNOME")];
+        assert!(!focus_follows_mouse(env(&gnome)));
+        let empty = [("HYPRLAND_INSTANCE_SIGNATURE", ""), ("SWAYSOCK", "")];
+        assert!(!focus_follows_mouse(env(&empty)));
     }
 }
