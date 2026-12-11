@@ -164,6 +164,7 @@ pub fn show(
         };
 
         let row = adw::ActionRow::builder()
+            .use_markup(false)
             .title(&entry.display_name)
             .activatable(true)
             .build();

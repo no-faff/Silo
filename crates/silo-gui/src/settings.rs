@@ -731,6 +731,7 @@ pub fn show_on_page(
             .any(|o| o.hidden && entry.answers_to(&o.desktop_file, o.profile_args.as_deref()));
 
         let row = adw::ActionRow::builder()
+            .use_markup(false)
             .title(&entry.display_name)
             .subtitle(&entry.desktop_file)
             .build();
@@ -855,6 +856,7 @@ pub fn show_on_page(
         };
 
         let row = adw::ActionRow::builder()
+            .use_markup(false)
             .title(&cb.name)
             .subtitle(&subtitle)
             .build();
@@ -1160,6 +1162,7 @@ pub fn show_on_page(
     open_browser_row.add_suffix(&open_btn);
 
     let redirect_row = adw::ActionRow::builder()
+        .use_markup(false)
         .visible(false)
         .build();
     redirect_row.add_prefix(&gtk::Image::from_icon_name("mail-forward-symbolic"));
@@ -1335,6 +1338,7 @@ pub fn show_on_page(
         .build();
 
     let uninstall_row = adw::ActionRow::builder()
+        .use_markup(false)
         .title("Uninstall Silo")
         .subtitle(&uninstall_subtitle)
         .activatable(true)
