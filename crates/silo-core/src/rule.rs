@@ -168,16 +168,24 @@ pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rul
         rules.remove(at);
     }
     // a pattern has one rule
-    let before = match at {
-        Some(at) => rules[..at.min(rules.len())]
+    let others_before = |at: usize| {
+        rules[..at.min(rules.len())]
             .iter()
             .filter(|r| r.pattern != new.pattern)
-            .count(),
+            .count()
+    };
+    let kept_place = at.map(others_before);
+    rules.retain(|r| r.pattern != new.pattern);
+    let before = match (edited, kept_place) {
+        // an edit keeps the place the person gave it
+        (Some(_), Some(place)) => place,
+        // a rule for a pattern that has one keeps its place, unless an earlier
+        // rule catches its links: then it would never apply
+        (None, Some(place)) => place.min(first_catching(rules, &new.pattern).unwrap_or(rules.len())),
         // a new rule goes ahead of an earlier one that would catch its links,
         // as the first matching rule wins
-        None => first_catching(rules, &new.pattern).unwrap_or(rules.len()),
+        _ => first_catching(rules, &new.pattern).unwrap_or(rules.len()),
     };
-    rules.retain(|r| r.pattern != new.pattern);
     rules.insert(before.min(rules.len()), new);
 }
 
@@ -672,6 +680,37 @@ mod tests {
             patterns(&rules),
             ["a.example.com", "github.com/gist/*", "github.com/gist", "*.example.com", "github.com"]
         );
+    }
+
+    #[test]
+    fn a_new_rule_for_a_pattern_that_has_one_moves_ahead_of_an_earlier_rule_that_catches_it() {
+        let mut rules = vec![exception_rule("*.example.com"), rule("a.example.com")];
+
+        put_rule(&mut rules, None, rule("a.example.com"));
+
+        assert_eq!(patterns(&rules), ["a.example.com", "*.example.com"]);
+        let found = find_matching_rule(&rules, "a.example.com", "/").unwrap();
+        assert!(found.browser.is_some());
+    }
+
+    #[test]
+    fn a_new_rule_for_a_pattern_that_has_one_keeps_its_place_when_nothing_earlier_catches_it() {
+        let mut rules = vec![rule("b.com"), rule("a.example.com"), exception_rule("*.example.com")];
+
+        put_rule(&mut rules, None, exception_rule("a.example.com"));
+
+        assert_eq!(patterns(&rules), ["b.com", "a.example.com", "*.example.com"]);
+        assert!(rules[1].browser.is_none());
+    }
+
+    #[test]
+    fn an_edit_keeps_the_place_it_was_given_even_behind_a_rule_that_catches_it() {
+        let mine = rule("b.com");
+        let mut rules = vec![exception_rule("*.example.com"), mine.clone(), rule("a.example.com")];
+
+        put_rule(&mut rules, Some((1, &mine)), rule("a.example.com"));
+
+        assert_eq!(patterns(&rules), ["*.example.com", "a.example.com"]);
     }
 
     #[test]
