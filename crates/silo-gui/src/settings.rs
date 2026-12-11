@@ -1144,7 +1144,7 @@ pub fn show_on_page(
                                     eprintln!("silo: import save failed: {e}");
                                     let failed = adw::AlertDialog::builder()
                                         .heading("Import failed")
-                                        .body(format!("Silo could not save the imported settings: {e}"))
+                                        .body(format!("Silo couldn't save the imported settings: {e}"))
                                         .build();
                                     failed.add_responses(&[("close", "Close")]);
                                     failed.present(Some(&win));

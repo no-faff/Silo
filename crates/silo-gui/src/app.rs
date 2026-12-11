@@ -194,29 +194,51 @@ pub fn show_error_dialog(app: &adw::Application, heading: &str, body: &str) {
     dialog.present(Some(&window));
 }
 
-/// Saves the config, and says whether it was saved. If Silo refused because
-/// the settings file has a mistake in it, says so in the window that is open,
-/// once, however many changes are refused while it is up.
+/// Saves the config, and says whether it was saved. If it was not, says so in
+/// the window that is open, once, however many changes are refused while the
+/// message is up.
 pub fn save_config(config: &Config) -> bool {
     let Err(e) = silo_core::config::save(config) else {
         return true;
     };
     eprintln!("silo: failed to save config: {e}");
-    if e.kind() == std::io::ErrorKind::InvalidData {
-        thread_local!(static SHOWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-        if !SHOWING.get() {
-            SHOWING.set(true);
-            let parent = gio::Application::default()
-                .and_downcast::<adw::Application>()
-                .and_then(|app| app.active_window());
-            show_config_problem(
-                parent.as_ref(),
-                e.to_string().trim_start_matches("invalid config: "),
-                || SHOWING.set(false),
-            );
-        }
+    thread_local!(static SHOWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    let parent = gio::Application::default()
+        .and_downcast::<adw::Application>()
+        .and_then(|app| app.active_window());
+    // a message with no window to sit on is never shown, so would never be closed
+    if let Some(parent) = parent
+        && !SHOWING.get()
+    {
+        SHOWING.set(true);
+        show_save_error(Some(&parent), &e, || SHOWING.set(false));
     }
     false
+}
+
+/// Tells the user why the config was not saved: because the settings file has
+/// a mistake in it, or for another reason, such as a folder that cannot be
+/// written to. `on_close` runs when the message is dismissed.
+pub fn show_save_error(
+    parent: Option<&gtk::Window>,
+    error: &std::io::Error,
+    on_close: impl Fn() + 'static,
+) {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        show_config_problem(
+            parent,
+            error.to_string().trim_start_matches("invalid config: "),
+            on_close,
+        );
+    } else {
+        show_message(
+            parent,
+            "Silo couldn't save your settings",
+            "Your change hasn't been saved.",
+            &format!("{}\n{error}", silo_core::config::config_path().display()),
+            on_close,
+        );
+    }
 }
 
 /// Tells the user their settings file cannot be read, and where.
@@ -226,12 +248,26 @@ pub fn show_config_problem(
     why: &str,
     on_close: impl Fn() + 'static,
 ) {
-    let dialog = adw::AlertDialog::builder()
-        .heading("Silo can't read your settings")
-        .body("Your settings file has a mistake in it, so Silo is showing the default settings and won't save any changes over it. Fix the mistake and open Settings again, or use Import config on the Rules tab.")
-        .build();
+    show_message(
+        parent,
+        "Silo can't read your settings",
+        "Your settings file has a mistake in it, so Silo is showing the default settings and won't save any changes over it. Fix the mistake and open Settings again, or use Import config on the Rules tab.",
+        &format!("{}\n{why}", silo_core::config::config_path().display()),
+        on_close,
+    );
+}
+
+/// A message with some selectable detail under it and one Close button.
+fn show_message(
+    parent: Option<&gtk::Window>,
+    heading: &str,
+    body: &str,
+    detail: &str,
+    on_close: impl Fn() + 'static,
+) {
+    let dialog = adw::AlertDialog::builder().heading(heading).body(body).build();
     let place = gtk::Label::builder()
-        .label(format!("{}\n{why}", silo_core::config::config_path().display()))
+        .label(detail)
         .selectable(true)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)

@@ -296,12 +296,11 @@ pub fn show(
         let win_for_btn = window.clone();
 
         btn.connect_clicked(move |_| {
-            // A rule cannot be saved over a settings file with an error in it.
-            // Say so first: the browser opening takes the picker's focus, and
-            // the picker closes with it.
-            if let Some(why) = config::problem() {
+            // Save the rule first and say if it could not be: the browser
+            // opening takes the picker's focus, and the picker closes with it.
+            if let Err(e) = save_rule(&pattern_for_btn, &entry, &win_for_btn) {
                 let (entry, url, win) = (entry.clone(), url_for_btn.clone(), win_for_btn.clone());
-                crate::app::show_config_problem(Some(win_for_btn.upcast_ref()), &why, move || {
+                crate::app::show_save_error(Some(win_for_btn.upcast_ref()), &e, move || {
                     if let Err(e) = silo_core::launcher::launch(&entry, &url) {
                         eprintln!("silo: {e}");
                     }
@@ -318,7 +317,6 @@ pub fn show(
                 dialog.present(Some(&win_for_btn));
                 return;
             }
-            save_rule(&pattern_for_btn, &entry, &win_for_btn);
             win_for_btn.close();
         });
     }
@@ -421,7 +419,7 @@ fn save_rule(
     pattern: &str,
     entry: &BrowserEntry,
     window: &adw::ApplicationWindow,
-) {
+) -> std::io::Result<()> {
     let mut config = config::load();
 
     let (w, h) = window.default_size();
@@ -439,9 +437,11 @@ fn save_rule(
     };
     silo_core::rule::put_rule(&mut config.rules, None, new_rule);
 
-    if let Err(e) = config::save(&config) {
+    let saved = config::save(&config);
+    if let Err(e) = &saved {
         eprintln!("silo: failed to save config: {e}");
     }
+    saved
 }
 
 #[cfg(test)]
