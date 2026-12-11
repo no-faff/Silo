@@ -305,18 +305,7 @@ fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
                 let profiles = detect_chromium_profiles(&local_state);
                 if !profiles.is_empty() {
                     found_profiles = true;
-                    for (dir, name) in profiles {
-                        entries.push(BrowserEntry {
-                            desktop_file: de.id.clone(),
-                            display_name: format!("{} - {}", de.name, name),
-                            icon: de.icon.clone(),
-                            profile_args: Some(format!("--profile-directory={}", shlex::try_quote(&dir).unwrap_or(std::borrow::Cow::Borrowed(&dir)))),
-                            exec: de.exec.clone(),
-                            old_args: Vec::new(),
-                            default_profile: false,
-                            partial: false,
-                        });
-                    }
+                    entries.extend(chromium_entries(de, profiles));
                     break;
                 }
             }
@@ -374,6 +363,25 @@ fn apply_names(entries: &mut [BrowserEntry], config: &crate::config::Config) {
                 entry.display_name = name.clone();
             }
     }
+}
+
+fn chromium_entries(de: &desktop::DesktopEntry, profiles: Vec<(String, String)>) -> Vec<BrowserEntry> {
+    profiles
+        .into_iter()
+        .map(|(dir, name)| BrowserEntry {
+            default_profile: dir == "Default",
+            desktop_file: de.id.clone(),
+            display_name: format!("{} - {}", de.name, name),
+            icon: de.icon.clone(),
+            profile_args: Some(format!(
+                "--profile-directory={}",
+                shlex::try_quote(&dir).unwrap_or(std::borrow::Cow::Borrowed(&dir))
+            )),
+            exec: de.exec.clone(),
+            old_args: Vec::new(),
+            partial: false,
+        })
+        .collect()
 }
 
 /// Like discover(), but applies overrides (hiding, name changes) and appends
@@ -609,6 +617,35 @@ mod tests {
         assert_eq!(
             listed(Some(&target("--profile /gone"))),
             (vec!["--profile /f/a".into(), "firefox.desktop (not found)".into()], Some(1))
+        );
+    }
+
+    #[test]
+    fn chromium_default_profile_takes_over_from_the_single_entry() {
+        let de = desktop::DesktopEntry {
+            id: "chromium.desktop".into(),
+            name: "Chromium".into(),
+            exec: "chromium %U".into(),
+            icon: "chromium".into(),
+            mime_types: Vec::new(),
+            no_display: false,
+        };
+        let entries = chromium_entries(
+            &de,
+            vec![("Default".into(), "Me".into()), ("Profile 1".into(), "Work".into())],
+        );
+
+        let defaults: Vec<bool> = entries.iter().map(|e| e.default_profile).collect();
+        assert_eq!(defaults, [true, false]);
+
+        let mut config = crate::config::Config {
+            fallback_browser: Some(BrowserRef { desktop_file: de.id.clone(), args: None }),
+            ..crate::config::Config::default()
+        };
+        assert!(crate::migrate::migrate(&mut config, &entries));
+        assert_eq!(
+            config.fallback_browser.unwrap().args.as_deref(),
+            Some("--profile-directory=Default")
         );
     }
 
