@@ -82,6 +82,7 @@ pub fn find_stale_rules<'a>(rules: &'a [Rule], browsers: &[BrowserEntry]) -> Vec
                 !browsers
                     .iter()
                     .any(|b| b.answers_to(&browser.desktop_file, browser.args.as_deref()))
+                    && unlisted_profile(browsers, browser).is_none()
             } else {
                 false // exception rules are never stale
             }
@@ -103,6 +104,7 @@ pub fn destination(
         all.iter()
             .find(|b| b.answers_to(&wanted.desktop_file, wanted.args.as_deref()))
             .cloned()
+            .or_else(|| unlisted_profile(&all, wanted))
     };
 
     // suspended means the picker for everything, the fallback included
@@ -122,6 +124,33 @@ pub fn destination(
         return None;
     }
     config.fallback_browser.as_ref().and_then(find)
+}
+
+/// The profile a saved reference names, when its browser's profiles could not
+/// all be listed (a profile group's database was unreadable) and so this one
+/// may be missing from the list. It opens only if its folder is there.
+fn unlisted_profile(all: &[BrowserEntry], wanted: &BrowserRef) -> Option<BrowserEntry> {
+    let args = wanted.args.as_deref()?;
+    let folder = match shlex::split(args)?.as_slice() {
+        [flag, folder] if flag == "--profile" => std::path::PathBuf::from(folder),
+        _ => return None,
+    };
+    if !folder.is_absolute() {
+        return None;
+    }
+    let browser = all
+        .iter()
+        .find(|b| b.desktop_file == wanted.desktop_file && b.partial)?;
+    if !matches!(std::fs::exists(&folder), Ok(true)) {
+        return None;
+    }
+    Some(BrowserEntry {
+        display_name: folder.file_name()?.to_string_lossy().to_string(),
+        profile_args: Some(args.to_string()),
+        old_args: Vec::new(),
+        default_profile: false,
+        ..browser.clone()
+    })
 }
 
 /// Adds `new`, or saves it over the rule being edited, which was listed at
@@ -505,6 +534,68 @@ mod tests {
         config.always_ask = true;
         assert_eq!(goes_to(&config, "ruled.example"), Some("a".to_string()));
         assert_eq!(goes_to(&config, "other.example"), None);
+    }
+
+    /// A rule and the fallback on a profile that could not be listed, as when
+    /// a profile group's database was unreadable.
+    fn profile_not_listed(folder: &str) -> (Config, Vec<BrowserEntry>) {
+        let args = format!("--profile {folder}");
+        let mut listed = found("--profile /f/listed");
+        listed.partial = true;
+        let config = Config {
+            rules: vec![Rule { pattern: "ruled.example".to_string(), browser: Some(target(&args)) }],
+            fallback_browser: Some(target("--profile /f/listed")),
+            ..Config::default()
+        };
+        (config, vec![listed])
+    }
+
+    #[test]
+    fn a_rule_opens_its_profile_when_the_browsers_profiles_could_not_all_be_listed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("grouped");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.to_string_lossy().to_string();
+        let (config, detected) = profile_not_listed(&folder);
+
+        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
+
+        assert_eq!(entry.profile_args, Some(format!("--profile {folder}")));
+        assert_eq!(entry.exec, "firefox %u");
+    }
+
+    #[test]
+    fn a_rule_on_a_profile_that_could_not_be_listed_is_not_stale_while_its_folder_is_there() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("grouped");
+        std::fs::create_dir(&folder).unwrap();
+        let (config, detected) = profile_not_listed(&folder.to_string_lossy());
+        assert!(find_stale_rules(&config.rules, &detected).is_empty());
+
+        let (config, detected) = profile_not_listed("/nowhere/grouped");
+        assert_eq!(find_stale_rules(&config.rules, &detected).len(), 1);
+    }
+
+    #[test]
+    fn a_profile_folder_that_is_not_there_is_not_opened() {
+        let (config, detected) = profile_not_listed("/nowhere/grouped");
+
+        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
+
+        assert_eq!(entry.profile_args, Some("--profile /f/listed".to_string()));
+    }
+
+    #[test]
+    fn a_profile_missing_from_a_complete_list_is_not_opened() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("deleted-in-the-manager");
+        std::fs::create_dir(&folder).unwrap();
+        let (config, mut detected) = profile_not_listed(&folder.to_string_lossy());
+        detected[0].partial = false;
+
+        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
+
+        assert_eq!(entry.profile_args, Some("--profile /f/listed".to_string()));
     }
 
     #[test]
