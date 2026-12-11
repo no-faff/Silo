@@ -106,7 +106,7 @@ fn folders(desktop_id: &str) -> Option<Folders> {
     } else if id.contains("zen") {
         folders(".zen", Some("zen"), "")
     } else if id.contains("mullvad") {
-        folders(".mullvad", None, "")
+        folders(".mullvad-browser/.mullvad/mullvadbrowser", None, "")
     } else {
         None
     }
@@ -696,7 +696,11 @@ Locked=1
         assert_eq!(root("floorp.desktop"), rel(".config/floorp"));
         assert_eq!(root("zen.desktop"), rel(".config/zen"));
         assert_eq!(root("waterfox.desktop"), rel(".waterfox"));
-        assert_eq!(root("mullvad-browser.desktop"), rel(".mullvad"));
+        // Mullvad's launcher makes ~/.mullvad-browser the browser's home
+        assert_eq!(
+            root("mullvad-browser.desktop"),
+            rel(".mullvad-browser/.mullvad/mullvadbrowser")
+        );
 
         // LibreWolf only stays in the old folder if a profiles.ini is in it
         fs::create_dir_all(rel(".librewolf")).unwrap();
@@ -775,6 +779,26 @@ Locked=1
         assert_eq!(
             found[0].dir,
             home.path().join(".var/app/org.mozilla.firefox/config/mozilla/firefox/a.a")
+        );
+    }
+
+    #[test]
+    fn mullvad_flatpak_hands_over_the_inside_path() {
+        let home = Home::new();
+        home.write(
+            ".var/app/net.mullvad.MullvadBrowser/.mullvad-browser/.mullvad/mullvadbrowser/profiles.ini",
+            "[Profile0]\nName=default-release\nPath=a.a\nIsRelative=1\n",
+        );
+
+        let found = detect(
+            "net.mullvad.MullvadBrowser.desktop",
+            "flatpak run net.mullvad.MullvadBrowser %u",
+            &home.places(),
+        );
+
+        assert_eq!(
+            found[0].dir,
+            home.path().join(".mullvad-browser/.mullvad/mullvadbrowser/a.a")
         );
     }
 

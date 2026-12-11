@@ -108,6 +108,7 @@ fn detect_family(desktop_id: &str) -> BrowserFamily {
         "io.gitlab.librewolf-community",
         "one.ablaze.floorp",
         "zen_browser",
+        "mullvadbrowser",
     ];
 
     for known in &chromium_ids {
@@ -648,6 +649,13 @@ mod tests {
             config.fallback_browser.unwrap().args.as_deref(),
             Some("--profile-directory=Default")
         );
+    }
+
+    #[test]
+    fn detect_family_mullvad_under_each_of_its_ids() {
+        for id in ["mullvad-browser.desktop", "net.mullvad.MullvadBrowser.desktop"] {
+            assert!(matches!(detect_family(id), BrowserFamily::Firefox), "{id}");
+        }
     }
 
     #[test]
