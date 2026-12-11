@@ -193,3 +193,54 @@ pub fn show_error_dialog(app: &adw::Application, heading: &str, body: &str) {
     });
     dialog.present(Some(&window));
 }
+
+/// Saves the config, and says whether it was saved. If Silo refused because
+/// the settings file has a mistake in it, says so in the window that is open,
+/// once, however many changes are refused while it is up.
+pub fn save_config(config: &Config) -> bool {
+    let Err(e) = silo_core::config::save(config) else {
+        return true;
+    };
+    eprintln!("silo: failed to save config: {e}");
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        thread_local!(static SHOWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !SHOWING.get() {
+            SHOWING.set(true);
+            let parent = gio::Application::default()
+                .and_downcast::<adw::Application>()
+                .and_then(|app| app.active_window());
+            show_config_problem(
+                parent.as_ref(),
+                e.to_string().trim_start_matches("invalid config: "),
+                || SHOWING.set(false),
+            );
+        }
+    }
+    false
+}
+
+/// Tells the user their settings file cannot be read, and where.
+/// `on_close` runs when the dialog is dismissed.
+pub fn show_config_problem(
+    parent: Option<&gtk::Window>,
+    why: &str,
+    on_close: impl Fn() + 'static,
+) {
+    let dialog = adw::AlertDialog::builder()
+        .heading("Silo can't read your settings")
+        .body("Your settings file has a mistake in it, so Silo is showing the default settings and won't save any changes over it. Fix the mistake and open Settings again, or use Import config on the Rules tab.")
+        .build();
+    let place = gtk::Label::builder()
+        .label(format!("{}\n{why}", silo_core::config::config_path().display()))
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .justify(gtk::Justification::Center)
+        .css_classes(["dim-label"])
+        .build();
+    place.set_focusable(false);
+    dialog.set_extra_child(Some(&place));
+    dialog.add_responses(&[("close", "Close")]);
+    dialog.connect_response(None, move |_, _| on_close());
+    dialog.present(parent);
+}

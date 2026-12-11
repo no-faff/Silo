@@ -4,7 +4,8 @@ use silo_core::config::{self, BrowserRef, Config, Rule};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-fn save_browser_order_swapped(browsers: &[BrowserEntry], a: usize, b: usize) {
+/// Whether the new order was saved.
+fn save_browser_order_swapped(browsers: &[BrowserEntry], a: usize, b: usize) -> bool {
     let mut order: Vec<BrowserRef> = browsers
         .iter()
         .map(|e| BrowserRef {
@@ -15,9 +16,7 @@ fn save_browser_order_swapped(browsers: &[BrowserEntry], a: usize, b: usize) {
     order.swap(a, b);
     let mut config = config::load();
     config.browser_order = order;
-    if let Err(e) = config::save(&config) {
-        eprintln!("silo: failed to save config: {e}");
-    }
+    crate::app::save_config(&config)
 }
 
 /// The rules on the Rules page, with the box that filters them. They are
@@ -228,9 +227,7 @@ impl RulesList {
     fn change(&self, edit: impl FnOnce(&mut Vec<Rule>)) {
         let mut config = config::load();
         edit(&mut config.rules);
-        if let Err(e) = config::save(&config) {
-            eprintln!("silo: failed to save config: {e}");
-        }
+        crate::app::save_config(&config);
         self.refill();
     }
 
@@ -507,8 +504,9 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
             args,
         });
 
-        if let Err(e) = config::save(&config) {
-            eprintln!("silo: failed to save config: {e}");
+        // a refused save keeps the window, so the message stays on screen
+        if !crate::app::save_config(&config) {
+            return;
         }
 
         if let Some(app) = window_ref.application().and_downcast::<adw::Application>() {
@@ -534,7 +532,13 @@ pub fn present_open(app: &adw::Application) -> Option<adw::PreferencesWindow> {
 
 /// Shows Settings, or brings the open Settings window forward if there is one.
 pub fn show(app: &adw::Application, config: &Config, browsers: &[BrowserEntry]) -> adw::PreferencesWindow {
-    present_open(app).unwrap_or_else(|| show_on_page(app, config, browsers, None))
+    present_open(app).unwrap_or_else(|| {
+        let window = show_on_page(app, config, browsers, None);
+        if let Some(why) = config::problem() {
+            crate::app::show_config_problem(Some(window.upcast_ref()), &why, || {});
+        }
+        window
+    })
 }
 
 pub fn show_on_page(
@@ -647,7 +651,12 @@ pub fn show_on_page(
                             if previous.is_some() {
                                 config.previous_default_browser = previous;
                             }
-                            let _ = config::save(&config);
+                            if !crate::app::save_config(&config) {
+                                // keep the window, so the message stays on screen
+                                btn_ref.set_label("Set as default browser");
+                                btn_ref.set_sensitive(true);
+                                return gtk::glib::ControlFlow::Break;
+                            }
                             // Reopen settings - it'll show the "all set" state
                             win.destroy();
                             let config = config::load();
@@ -782,9 +791,7 @@ pub fn show_on_page(
                 o.hidden || o.display_name.is_some()
             });
 
-            if let Err(e) = config::save(&config) {
-                eprintln!("silo: failed to save config: {e}");
-            }
+            crate::app::save_config(&config);
         });
         row.add_suffix(&toggle);
 
@@ -803,7 +810,9 @@ pub fn show_on_page(
             let win_for_up = window.clone();
             let app_for_up = app.clone();
             up_btn.connect_clicked(move |_| {
-                save_browser_order_swapped(&all_b, move_idx, move_idx - 1);
+                if !save_browser_order_swapped(&all_b, move_idx, move_idx - 1) {
+                    return;
+                }
                 win_for_up.destroy();
                 let config = config::load();
                 let browsers = silo_core::browser::discover_with_config(&config);
@@ -827,7 +836,9 @@ pub fn show_on_page(
             let win_for_down = window.clone();
             let app_for_down = app.clone();
             down_btn.connect_clicked(move |_| {
-                save_browser_order_swapped(&all_b, move_idx, move_idx + 1);
+                if !save_browser_order_swapped(&all_b, move_idx, move_idx + 1) {
+                    return;
+                }
                 win_for_down.destroy();
                 let config = config::load();
                 let browsers = silo_core::browser::discover_with_config(&config);
@@ -886,9 +897,7 @@ pub fn show_on_page(
         delete_btn.connect_clicked(move |_| {
             let mut config = config::load();
             config.custom_browsers.retain(|cb| !(cb.name == name_for_del && cb.command == cmd_for_del));
-            if let Err(e) = config::save(&config) {
-                eprintln!("silo: failed to save config: {e}");
-            }
+            crate::app::save_config(&config);
             group_for_del.remove(&row_ref);
         });
 
@@ -961,9 +970,7 @@ pub fn show_on_page(
                 }
             });
         }
-        if let Err(e) = config::save(&config) {
-            eprintln!("silo: failed to save config: {e}");
-        }
+        crate::app::save_config(&config);
     });
 
     unmatched_group.add(&unmatched_row);
@@ -987,9 +994,7 @@ pub fn show_on_page(
     suspend_row.connect_active_notify(move |row| {
         let mut config = config::load();
         config.rules_suspended = row.is_active();
-        if let Err(e) = config::save(&config) {
-            eprintln!("silo: failed to save config: {e}");
-        }
+        crate::app::save_config(&config);
         let _ = &window_for_suspend;
     });
 
@@ -1090,6 +1095,13 @@ pub fn show_on_page(
                                 }
                                 if let Err(e) = config::replace(&imported) {
                                     eprintln!("silo: import save failed: {e}");
+                                    let failed = adw::AlertDialog::builder()
+                                        .heading("Import failed")
+                                        .body(format!("Silo could not save the imported settings: {e}"))
+                                        .build();
+                                    failed.add_responses(&[("close", "Close")]);
+                                    failed.present(Some(&win));
+                                    return;
                                 }
                                 if let Some(app) = win.application().and_downcast::<adw::Application>() {
                                     win.destroy();

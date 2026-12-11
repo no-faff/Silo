@@ -296,6 +296,19 @@ pub fn show(
         let win_for_btn = window.clone();
 
         btn.connect_clicked(move |_| {
+            // A rule cannot be saved over a settings file with an error in it.
+            // Say so first: the browser opening takes the picker's focus, and
+            // the picker closes with it.
+            if let Some(why) = config::problem() {
+                let (entry, url, win) = (entry.clone(), url_for_btn.clone(), win_for_btn.clone());
+                crate::app::show_config_problem(Some(win_for_btn.upcast_ref()), &why, move || {
+                    if let Err(e) = silo_core::launcher::launch(&entry, &url) {
+                        eprintln!("silo: {e}");
+                    }
+                    win.close();
+                });
+                return;
+            }
             if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
                 let dialog = adw::AlertDialog::builder()
                     .heading("Failed to open browser")

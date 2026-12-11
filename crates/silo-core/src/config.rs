@@ -91,6 +91,21 @@ pub fn try_load_from(path: &std::path::Path) -> Result<Config, String> {
         .map_err(|e| format!("invalid config: {e}"))
 }
 
+/// Why the config file cannot be read as a config, if it is there, has
+/// something in it and cannot. The reason names the line and column.
+pub fn problem() -> Option<String> {
+    problem_in(&config_path())
+}
+
+fn problem_in(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) if contents.trim().is_empty() => None,
+        Ok(contents) => serde_json::from_str::<Config>(&contents).err().map(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 /// Returns default config if the file is missing or corrupt.
 pub fn load_from(path: &std::path::Path) -> Config {
     match std::fs::read_to_string(path) {
@@ -110,9 +125,12 @@ pub fn save(config: &Config) -> Result<(), std::io::Error> {
 ///
 /// A config file that is there but cannot be read as a config is never
 /// written over, as it holds what the user wrote and loading it gave only the
-/// defaults. That fails with `ErrorKind::InvalidData` and says why.
+/// defaults. That fails with `ErrorKind::InvalidData` and says why. An empty
+/// file is written over, as a missing one is.
 pub fn save_to(config: &Config, path: &std::path::Path) -> Result<(), std::io::Error> {
     match std::fs::read_to_string(path) {
+        // a file with nothing in it holds nothing to lose
+        Ok(contents) if contents.trim().is_empty() => {}
         Ok(contents) => {
             if let Err(e) = serde_json::from_str::<Config>(&contents) {
                 return Err(std::io::Error::new(
@@ -290,13 +308,31 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_config_file_is_not_written_over() {
+    fn an_empty_config_file_is_written_over_like_a_missing_one() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.json");
-        std::fs::write(&path, "").unwrap();
+        let config = Config { always_ask: true, ..Config::default() };
 
-        assert!(save_to(&Config::default(), &path).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        for empty in ["", " \n\t\n"] {
+            std::fs::write(&path, empty).unwrap();
+            assert_eq!(problem_in(&path), None);
+            save_to(&config, &path).unwrap();
+            assert_eq!(load_from(&path), config);
+        }
+    }
+
+    #[test]
+    fn the_problem_with_a_config_file_names_the_place() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        assert_eq!(problem_in(&path), None);
+
+        std::fs::write(&path, "{\"rules\": [").unwrap();
+        let why = problem_in(&path).unwrap();
+        assert!(why.contains("line 1 column 11"), "{why}");
+
+        save_to(&Config::default(), &dir.path().join("other.json")).unwrap();
+        assert_eq!(problem_in(&dir.path().join("other.json")), None);
     }
 
     #[test]
