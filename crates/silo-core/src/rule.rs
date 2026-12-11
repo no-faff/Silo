@@ -105,12 +105,17 @@ pub fn destination(
             .cloned()
     };
 
-    if !config.rules_suspended
-        && let Some(rule) = find_matching_rule(&config.rules, domain, path)
-        && let Some(ref browser) = rule.browser
-        && let Some(entry) = find(browser)
-    {
-        return Some(entry);
+    // suspended means the picker for everything, the fallback included
+    if config.rules_suspended {
+        return None;
+    }
+
+    if let Some(rule) = find_matching_rule(&config.rules, domain, path) {
+        // a rule with no browser asks for the picker
+        let browser = rule.browser.as_ref()?;
+        if let Some(entry) = find(browser) {
+            return Some(entry);
+        }
     }
 
     if config.always_ask {
@@ -397,12 +402,27 @@ mod tests {
     }
 
     #[test]
-    fn suspended_rules_and_always_ask_are_honoured() {
+    fn an_always_show_picker_rule_beats_the_fallback() {
+        let mut config = hiding_a_and_b();
+        config.rules[0].browser = None;
+        assert_eq!(goes_to(&config, "ruled.example"), None);
+        assert_eq!(goes_to(&config, "other.example"), Some("b".to_string()));
+    }
+
+    #[test]
+    fn suspending_rules_shows_the_picker_for_every_link() {
         let mut config = hiding_a_and_b();
         config.rules_suspended = true;
-        assert_eq!(goes_to(&config, "ruled.example"), Some("b".to_string()));
-        config.always_ask = true;
         assert_eq!(goes_to(&config, "ruled.example"), None);
+        assert_eq!(goes_to(&config, "other.example"), None);
+    }
+
+    #[test]
+    fn always_ask_leaves_rules_working() {
+        let mut config = hiding_a_and_b();
+        config.always_ask = true;
+        assert_eq!(goes_to(&config, "ruled.example"), Some("a".to_string()));
+        assert_eq!(goes_to(&config, "other.example"), None);
     }
 
     #[test]
