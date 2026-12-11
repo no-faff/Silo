@@ -293,7 +293,8 @@ fn show_add_rule_dialog(
         }
 
         if let Some(app) = window_ref.application().and_downcast::<adw::Application>() {
-            window_ref.close();
+            // close() would only close the dialog that is still up
+            window_ref.destroy();
             let config = config::load();
             let browsers = silo_core::browser::discover_with_config(&config);
             show_on_page(&app, &config, &browsers, Some("rules"));
@@ -421,7 +422,7 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         }
 
         if let Some(app) = window_ref.application().and_downcast::<adw::Application>() {
-            window_ref.close();
+            window_ref.destroy();
             let config = config::load();
             let browsers = silo_core::browser::discover_with_config(&config);
             show_on_page(&app, &config, &browsers, Some("browsers"));
@@ -989,12 +990,12 @@ pub fn show_on_page(
                                     eprintln!("silo: import save failed: {e}");
                                 }
                                 if let Some(app) = win.application().and_downcast::<adw::Application>() {
-                                    win.close();
+                                    win.destroy();
                                     // an imported file may be from an earlier version
                                     let (config, browsers) = crate::app::load_config_and_browsers();
                                     show_on_page(&app, &config, &browsers, Some("rules"));
                                 } else {
-                                    win.close();
+                                    win.destroy();
                                 }
                             });
                             confirm.present(Some(&win_ref));
