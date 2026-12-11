@@ -1,4 +1,5 @@
-use crate::desktop;
+use crate::config::BrowserRef;
+use crate::{desktop, firefox};
 
 #[derive(Debug, Clone)]
 pub struct BrowserEntry {
@@ -7,6 +8,72 @@ pub struct BrowserEntry {
     pub icon: String,
     pub profile_args: Option<String>,
     pub exec: String,
+    /// Args that Silo 1.2 saved for this entry, so saved settings can follow it.
+    pub old_args: Vec<String>,
+    /// The profile the browser opens when not told which.
+    pub default_profile: bool,
+    /// Set when the browser's profiles could not all be read. Settings saved
+    /// by Silo 1.2 are then left as they are and still lead here.
+    pub partial: bool,
+}
+
+impl BrowserEntry {
+    /// Whether a saved setting naming `desktop_file` and `args` means this one.
+    pub fn answers_to(&self, desktop_file: &str, args: Option<&str>) -> bool {
+        self.desktop_file == desktop_file
+            && (self.profile_args.as_deref() == args
+                || self.partial
+                    && match args {
+                        Some(args) => self.old_args.iter().any(|old| old == args),
+                        None => self.default_profile,
+                    })
+    }
+}
+
+impl BrowserEntry {
+    /// Where the entry comes in a saved order, last if it is not in it.
+    pub fn order_in(&self, order: &[BrowserRef]) -> usize {
+        order
+            .iter()
+            .position(|o| self.answers_to(&o.desktop_file, o.args.as_deref()))
+            .unwrap_or(usize::MAX)
+    }
+}
+
+/// What the rule editor offers: the browsers in the picker, plus the rule's
+/// current target if it is not one of them, so that saving cannot drop it.
+/// Returns the list and where the target is in it.
+pub fn rule_choices(
+    visible: &[BrowserEntry],
+    all: &[BrowserEntry],
+    current: Option<&BrowserRef>,
+) -> (Vec<BrowserEntry>, Option<usize>) {
+    let mut choices = visible.to_vec();
+    let Some(current) = current else {
+        return (choices, None);
+    };
+    let (desktop_file, args) = (&current.desktop_file, current.args.as_deref());
+
+    if let Some(at) = choices.iter().position(|b| b.answers_to(desktop_file, args)) {
+        return (choices, Some(at));
+    }
+    let target = all
+        .iter()
+        .find(|b| b.answers_to(desktop_file, args))
+        .cloned()
+        .unwrap_or_else(|| BrowserEntry {
+            desktop_file: desktop_file.clone(),
+            display_name: format!("{desktop_file} (not found)"),
+            icon: String::new(),
+            profile_args: current.args.clone(),
+            exec: String::new(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        });
+    choices.push(target);
+    let at = choices.len() - 1;
+    (choices, Some(at))
 }
 
 enum BrowserFamily {
@@ -40,12 +107,17 @@ fn detect_family(desktop_id: &str) -> BrowserFamily {
         "org.mozilla.firefox",
         "io.gitlab.librewolf-community",
         "one.ablaze.floorp",
+        "zen_browser",
     ];
 
     for known in &chromium_ids {
         if id.contains(known) {
             return BrowserFamily::Chromium;
         }
+    }
+    // "zen" on its own would also match the likes of Zenmap
+    if id == "zen.desktop" {
+        return BrowserFamily::Firefox;
     }
     for known in &firefox_ids {
         if id.contains(known) {
@@ -80,32 +152,6 @@ pub fn detect_chromium_profiles(local_state_path: &std::path::Path) -> Vec<(Stri
             Some((dir.clone(), name.to_string()))
         })
         .collect()
-}
-
-/// Returns (profile_name for -P flag, display_name) pairs.
-pub fn detect_firefox_profiles(profiles_ini_path: &std::path::Path) -> Vec<(String, String)> {
-    let mut parser = configparser::ini::Ini::new();
-    if parser.load(profiles_ini_path).is_err() {
-        return Vec::new();
-    }
-
-    let mut profiles = Vec::new();
-
-    for section in parser.sections() {
-        if !section.to_lowercase().starts_with("profile") {
-            continue;
-        }
-        // skip bare [profile] without a number
-        if section.len() <= "profile".len() {
-            continue;
-        }
-
-        if let Some(name) = parser.get(&section, "name") {
-            profiles.push((name.clone(), name));
-        }
-    }
-
-    profiles
 }
 
 fn desktop_dirs() -> Vec<std::path::PathBuf> {
@@ -155,25 +201,6 @@ fn chromium_config_dirs(desktop_id: &str) -> Vec<&'static str> {
     }
 }
 
-fn firefox_config_dirs(desktop_id: &str) -> Vec<&'static str> {
-    let id = desktop_id.to_lowercase();
-    if id.contains("firefox") {
-        vec![".mozilla/firefox"]
-    } else if id.contains("librewolf") {
-        vec![".librewolf"]
-    } else if id.contains("waterfox") {
-        vec![".waterfox"]
-    } else if id.contains("floorp") {
-        vec![".floorp"]
-    } else if id.contains("zen") {
-        vec![".zen"]
-    } else if id.contains("mullvad") {
-        vec![".mullvad"]
-    } else {
-        vec![]
-    }
-}
-
 /// Scans .desktop file dirs and expands profiles for known browser families.
 pub fn discover() -> Vec<BrowserEntry> {
     let mut entries = Vec::new();
@@ -212,7 +239,7 @@ fn flatpak_id(desktop_id: &str) -> Option<&str> {
 }
 
 /// Returns the snap package name for known snap browsers, if any.
-fn snap_name(desktop_id: &str) -> Option<&'static str> {
+pub(crate) fn snap_name(desktop_id: &str) -> Option<&'static str> {
     let id = desktop_id.to_lowercase();
     if id.contains("firefox") {
         Some("firefox")
@@ -251,57 +278,15 @@ fn chromium_local_state_paths(
         }
     }
 
-    // Snap paths: ~/snap/{snap_name}/current/.config/{config_dir_name}/Local State
+    // Snap paths: ~/snap/{snap_name}/common/{config_dir_name}/Local State
     if let Some(snap) = snap_name(desktop_id) {
         for dir_name in &config_dirs {
             paths.push(
                 home.join("snap")
                     .join(snap)
-                    .join("current/.config")
+                    .join("common")
                     .join(dir_name)
                     .join("Local State"),
-            );
-        }
-    }
-
-    paths
-}
-
-/// Builds a list of candidate paths for a Firefox `profiles.ini` file:
-/// standard, Flatpak and Snap locations.
-fn firefox_profiles_ini_paths(
-    desktop_id: &str,
-    home: &std::path::Path,
-) -> Vec<std::path::PathBuf> {
-    let config_dirs = firefox_config_dirs(desktop_id);
-    let mut paths = Vec::new();
-
-    // Standard paths
-    for dir_name in &config_dirs {
-        paths.push(home.join(dir_name).join("profiles.ini"));
-    }
-
-    // Flatpak paths: ~/.var/app/{flatpak_id}/{firefox_config_dir}/profiles.ini
-    if let Some(fp_id) = flatpak_id(desktop_id) {
-        for dir_name in &config_dirs {
-            paths.push(
-                home.join(".var/app")
-                    .join(fp_id)
-                    .join(dir_name)
-                    .join("profiles.ini"),
-            );
-        }
-    }
-
-    // Snap paths: ~/snap/{snap_name}/current/{firefox_config_dir}/profiles.ini
-    if let Some(snap) = snap_name(desktop_id) {
-        for dir_name in &config_dirs {
-            paths.push(
-                home.join("snap")
-                    .join(snap)
-                    .join("current")
-                    .join(dir_name)
-                    .join("profiles.ini"),
             );
         }
     }
@@ -327,6 +312,9 @@ fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
                             icon: de.icon.clone(),
                             profile_args: Some(format!("--profile-directory={}", shlex::try_quote(&dir).unwrap_or(std::borrow::Cow::Borrowed(&dir)))),
                             exec: de.exec.clone(),
+                            old_args: Vec::new(),
+                            default_profile: false,
+                            partial: false,
                         });
                     }
                     break;
@@ -337,25 +325,26 @@ fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
             }
         }
         BrowserFamily::Firefox => {
-            let mut found_profiles = false;
-            for profiles_ini in firefox_profiles_ini_paths(&de.id, &home) {
-                let profiles = detect_firefox_profiles(&profiles_ini);
-                if !profiles.is_empty() {
-                    found_profiles = true;
-                    for (profile_name, display_name) in profiles {
-                        entries.push(BrowserEntry {
-                            desktop_file: de.id.clone(),
-                            display_name: format!("{} - {}", de.name, display_name),
-                            icon: de.icon.clone(),
-                            profile_args: Some(format!("-P {}", shlex::try_quote(&profile_name).unwrap_or(std::borrow::Cow::Borrowed(&profile_name)))),
-                            exec: de.exec.clone(),
-                        });
-                    }
-                    break;
-                }
-            }
-            if !found_profiles {
+            let places = firefox::Places {
+                home: &home,
+                config_home: &config_home,
+                legacy_home: std::env::var("MOZ_LEGACY_HOME").is_ok_and(|v| v.starts_with('1')),
+            };
+            let profiles = firefox::detect(&de.id, &de.exec, &places);
+            if profiles.is_empty() {
                 entries.push(single_entry(de));
+            }
+            for profile in profiles {
+                entries.push(BrowserEntry {
+                    desktop_file: de.id.clone(),
+                    display_name: format!("{} - {}", de.name, profile.name),
+                    icon: de.icon.clone(),
+                    profile_args: Some(profile.launch_args()),
+                    exec: de.exec.clone(),
+                    old_args: profile.old_args,
+                    default_profile: profile.is_default,
+                    partial: profile.partial,
+                });
             }
         }
         BrowserFamily::Unknown => {
@@ -364,58 +353,76 @@ fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
     }
 }
 
-/// Like discover(), but applies overrides (hiding, name changes) and appends
-/// custom browsers from the config.
-pub fn discover_with_config(config: &crate::config::Config) -> Vec<BrowserEntry> {
-    let mut entries = discover();
+/// Every entry a saved setting can point at: `detected` under its chosen
+/// names, hidden ones included, followed by the browsers added by hand.
+pub fn with_names_and_custom(
+    mut detected: Vec<BrowserEntry>,
+    config: &crate::config::Config,
+) -> Vec<BrowserEntry> {
+    apply_names(&mut detected, config);
+    detected.extend(custom_entries(config));
+    detected
+}
 
-    // Apply overrides
-    for entry in &mut entries {
-        if let Some(ov) = config.browser_overrides.iter().find(|o| {
-            o.desktop_file == entry.desktop_file
-                && o.profile_args.as_deref() == entry.profile_args.as_deref()
-        })
+fn apply_names(entries: &mut [BrowserEntry], config: &crate::config::Config) {
+    for entry in entries {
+        if let Some(ov) = config
+            .browser_overrides
+            .iter()
+            .find(|o| entry.answers_to(&o.desktop_file, o.profile_args.as_deref()))
             && let Some(ref name) = ov.display_name {
                 entry.display_name = name.clone();
             }
     }
+}
+
+/// Like discover(), but applies overrides (hiding, name changes) and appends
+/// custom browsers from the config.
+pub fn discover_with_config(config: &crate::config::Config) -> Vec<BrowserEntry> {
+    with_config(discover(), config)
+}
+
+/// discover_with_config() for browsers already detected.
+pub fn with_config(
+    mut entries: Vec<BrowserEntry>,
+    config: &crate::config::Config,
+) -> Vec<BrowserEntry> {
+    apply_names(&mut entries, config);
 
     // Remove hidden browsers
     entries.retain(|e| {
-        !config.browser_overrides.iter().any(|o| {
-            o.desktop_file == e.desktop_file
-                && o.profile_args.as_deref() == e.profile_args.as_deref()
-                && o.hidden
-        })
+        !config
+            .browser_overrides
+            .iter()
+            .any(|o| o.hidden && e.answers_to(&o.desktop_file, o.profile_args.as_deref()))
     });
 
     // Apply custom ordering
     if !config.browser_order.is_empty() {
-        entries.sort_by_key(|e| {
-            let ref_key = crate::config::BrowserRef {
-                desktop_file: e.desktop_file.clone(),
-                args: e.profile_args.clone(),
-            };
-            config
-                .browser_order
-                .iter()
-                .position(|o| o == &ref_key)
-                .unwrap_or(usize::MAX)
-        });
+        entries.sort_by_key(|e| e.order_in(&config.browser_order));
     }
 
-    // Append custom browsers
-    for cb in &config.custom_browsers {
-        entries.push(BrowserEntry {
+    entries.extend(custom_entries(config));
+
+    entries
+}
+
+/// The browsers added by hand in Settings.
+pub fn custom_entries(config: &crate::config::Config) -> Vec<BrowserEntry> {
+    config
+        .custom_browsers
+        .iter()
+        .map(|cb| BrowserEntry {
             desktop_file: format!("custom:{}", cb.name),
             display_name: cb.name.clone(),
             icon: "application-x-executable".to_string(),
             profile_args: cb.args.clone(),
             exec: cb.command.clone(),
-        });
-    }
-
-    entries
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        })
+        .collect()
 }
 
 fn single_entry(de: &desktop::DesktopEntry) -> BrowserEntry {
@@ -425,6 +432,9 @@ fn single_entry(de: &desktop::DesktopEntry) -> BrowserEntry {
         icon: de.icon.clone(),
         profile_args: None,
         exec: de.exec.clone(),
+        old_args: Vec::new(),
+        default_profile: false,
+        partial: false,
     }
 }
 
@@ -453,26 +463,8 @@ mod tests {
     }
 
     #[test]
-    fn detect_firefox_profiles_from_ini() {
-        let profiles = detect_firefox_profiles(&fixture("firefox-profiles.ini"));
-        assert_eq!(profiles.len(), 2);
-        assert!(profiles
-            .iter()
-            .any(|(id, name)| id == "default-release" && name == "default-release"));
-        assert!(profiles
-            .iter()
-            .any(|(id, name)| id == "Work" && name == "Work"));
-    }
-
-    #[test]
     fn detect_chromium_profiles_missing_file() {
         let profiles = detect_chromium_profiles(&PathBuf::from("/nonexistent"));
-        assert!(profiles.is_empty());
-    }
-
-    #[test]
-    fn detect_firefox_profiles_missing_file() {
-        let profiles = detect_firefox_profiles(&PathBuf::from("/nonexistent"));
         assert!(profiles.is_empty());
     }
 
@@ -490,6 +482,134 @@ mod tests {
             detect_family("firefox.desktop"),
             BrowserFamily::Firefox
         ));
+    }
+
+    #[test]
+    fn detect_family_zen_under_each_of_its_ids() {
+        for id in ["zen.desktop", "zen-browser.desktop", "app.zen_browser.zen.desktop"] {
+            assert!(matches!(detect_family(id), BrowserFamily::Firefox), "{id}");
+        }
+        assert!(matches!(detect_family("zenmap.desktop"), BrowserFamily::Unknown));
+    }
+
+    #[test]
+    fn every_entry_a_rule_can_name_includes_hidden_renamed_and_custom_ones() {
+        use crate::config::{BrowserOverride, Config, CustomBrowser};
+        let detected = vec![BrowserEntry {
+            desktop_file: "firefox.desktop".into(),
+            display_name: "Firefox - Fox2".into(),
+            icon: "firefox".into(),
+            profile_args: Some("--profile /f/b".into()),
+            exec: "firefox %u".into(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        }];
+        let config = Config {
+            browser_overrides: vec![BrowserOverride {
+                desktop_file: "firefox.desktop".into(),
+                profile_args: Some("--profile /f/b".into()),
+                display_name: Some("Work".into()),
+                hidden: true,
+            }],
+            custom_browsers: vec![CustomBrowser {
+                name: "Helium".into(),
+                command: "/opt/helium".into(),
+                args: None,
+            }],
+            ..Config::default()
+        };
+
+        let all = with_names_and_custom(detected, &config);
+
+        let names: Vec<&str> = all.iter().map(|e| e.display_name.as_str()).collect();
+        assert_eq!(names, ["Work", "Helium"]);
+        assert_eq!(all[1].desktop_file, "custom:Helium");
+    }
+
+    fn ff(args: &str, old: &[&str], partial: bool) -> BrowserEntry {
+        BrowserEntry {
+            desktop_file: "firefox.desktop".into(),
+            display_name: args.into(),
+            icon: "firefox".into(),
+            profile_args: Some(args.into()),
+            exec: "firefox %u".into(),
+            old_args: old.iter().map(|s| s.to_string()).collect(),
+            default_profile: !old.is_empty(),
+            partial,
+        }
+    }
+
+    #[test]
+    fn old_args_lead_to_an_entry_only_while_its_profiles_cannot_all_be_read() {
+        let entry = ff("--profile /f/a", &["-P a"], true);
+        assert!(entry.answers_to("firefox.desktop", Some("--profile /f/a")));
+        assert!(entry.answers_to("firefox.desktop", Some("-P a")));
+        assert!(entry.answers_to("firefox.desktop", None));
+        assert!(!entry.answers_to("firefox.desktop", Some("-P b")));
+        assert!(!entry.answers_to("other.desktop", Some("-P a")));
+
+        // once everything is read, settings are rewritten instead
+        let read = ff("--profile /f/a", &["-P a"], false);
+        assert!(!read.answers_to("firefox.desktop", Some("-P a")));
+        assert!(!read.answers_to("firefox.desktop", None));
+    }
+
+    #[test]
+    fn hiding_renaming_and_ordering_saved_by_the_old_args_still_apply() {
+        use crate::config::{BrowserOverride, Config};
+        let over = |args: &str, name: Option<&str>, hidden| BrowserOverride {
+            desktop_file: "firefox.desktop".into(),
+            profile_args: Some(args.into()),
+            display_name: name.map(Into::into),
+            hidden,
+        };
+        let detected = vec![
+            ff("--profile /f/a", &["-P a"], true),
+            ff("--profile /f/b", &["-P b"], true),
+            ff("--profile /f/c", &["-P c"], true),
+        ];
+        let config = Config {
+            browser_overrides: vec![over("-P a", None, true), over("-P b", Some("Bee"), false)],
+            browser_order: vec![BrowserRef {
+                desktop_file: "firefox.desktop".into(),
+                args: Some("-P c".into()),
+            }],
+            ..Config::default()
+        };
+
+        let shown = with_config(detected, &config);
+
+        let names: Vec<&str> = shown.iter().map(|e| e.display_name.as_str()).collect();
+        assert_eq!(names, ["--profile /f/c", "Bee"]);
+    }
+
+    #[test]
+    fn rule_editor_keeps_a_target_that_the_picker_does_not_list() {
+        let shown = ff("--profile /f/a", &[], false);
+        let hidden = ff("--profile /f/b", &[], false);
+        let all = vec![shown.clone(), hidden];
+        let visible = vec![shown];
+        let target = |args: &str| BrowserRef {
+            desktop_file: "firefox.desktop".into(),
+            args: Some(args.into()),
+        };
+        let listed = |current: Option<&BrowserRef>| {
+            let (choices, at) = rule_choices(&visible, &all, current);
+            let names: Vec<String> = choices.into_iter().map(|e| e.display_name).collect();
+            (names, at)
+        };
+
+        assert_eq!(listed(None), (vec!["--profile /f/a".into()], None));
+        assert_eq!(listed(Some(&target("--profile /f/a"))), (vec!["--profile /f/a".into()], Some(0)));
+        assert_eq!(
+            listed(Some(&target("--profile /f/b"))),
+            (vec!["--profile /f/a".into(), "--profile /f/b".into()], Some(1))
+        );
+        assert_eq!(
+            listed(Some(&target("--profile /gone"))),
+            (vec!["--profile /f/a".into(), "firefox.desktop (not found)".into()], Some(1))
+        );
     }
 
     #[test]
@@ -547,39 +667,7 @@ mod tests {
             &PathBuf::from("/home/test/.config/chromium/Local State")
         ));
         assert!(paths.contains(
-            &PathBuf::from("/home/test/snap/chromium/current/.config/chromium/Local State")
-        ));
-    }
-
-    #[test]
-    fn firefox_profiles_ini_paths_standard_and_flatpak() {
-        let home = PathBuf::from("/home/test");
-        let paths = firefox_profiles_ini_paths(
-            "org.mozilla.firefox.desktop",
-            &home,
-        );
-        // Standard
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.mozilla/firefox/profiles.ini")
-        ));
-        // Flatpak
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.var/app/org.mozilla.firefox/.mozilla/firefox/profiles.ini")
-        ));
-    }
-
-    #[test]
-    fn firefox_profiles_ini_paths_snap() {
-        let home = PathBuf::from("/home/test");
-        let paths = firefox_profiles_ini_paths(
-            "firefox.desktop",
-            &home,
-        );
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.mozilla/firefox/profiles.ini")
-        ));
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/snap/firefox/current/.mozilla/firefox/profiles.ini")
+            &PathBuf::from("/home/test/snap/chromium/common/chromium/Local State")
         ));
     }
 
@@ -597,21 +685,6 @@ mod tests {
         ));
         assert!(paths.contains(
             &PathBuf::from("/home/test/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Local State")
-        ));
-    }
-
-    #[test]
-    fn flatpak_librewolf_paths() {
-        let home = PathBuf::from("/home/test");
-        let paths = firefox_profiles_ini_paths(
-            "io.gitlab.librewolf-community.desktop",
-            &home,
-        );
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.librewolf/profiles.ini")
-        ));
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.var/app/io.gitlab.librewolf-community/.librewolf/profiles.ini")
         ));
     }
 }

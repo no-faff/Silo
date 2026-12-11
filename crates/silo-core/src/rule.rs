@@ -79,10 +79,9 @@ pub fn find_stale_rules<'a>(rules: &'a [Rule], browsers: &[BrowserEntry]) -> Vec
         .iter()
         .filter(|r| {
             if let Some(ref browser) = r.browser {
-                !browsers.iter().any(|b| {
-                    b.desktop_file == browser.desktop_file
-                        && b.profile_args.as_deref() == browser.args.as_deref()
-                })
+                !browsers
+                    .iter()
+                    .any(|b| b.answers_to(&browser.desktop_file, browser.args.as_deref()))
             } else {
                 false // exception rules are never stale
             }
@@ -245,6 +244,9 @@ mod tests {
             icon: "firefox".to_string(),
             profile_args: None,
             exec: "firefox %u".to_string(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
         }];
         let stale = find_stale_rules(&rules, &browsers);
         assert!(stale.is_empty());

@@ -1,5 +1,5 @@
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.92+-orange.svg)](https://www.rust-lang.org/)
 [![GTK4](https://img.shields.io/badge/GTK4-libadwaita-blue.svg)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
 
 # Silo
@@ -204,7 +204,7 @@ clicked the link.
 
 ## Building from source
 
-Requires Rust 1.85+ and GTK4/libadwaita development packages:
+Requires Rust 1.92+ and GTK4/libadwaita development packages:
 
 ```bash
 # Fedora

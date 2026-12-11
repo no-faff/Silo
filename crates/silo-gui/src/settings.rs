@@ -45,7 +45,9 @@ fn build_rules_group(
     });
     rules_group.set_header_suffix(Some(&add_btn));
 
-    let all_browsers = silo_core::browser::discover();
+    // hidden and hand-added browsers still count as found
+    let all_browsers =
+        silo_core::browser::with_names_and_custom(silo_core::browser::discover(), config);
     let stale_rules = silo_core::rule::find_stale_rules(&config.rules, &all_browsers);
 
     let rule_count = config.rules.len();
@@ -54,12 +56,9 @@ fn build_rules_group(
 
         let browser_name = match &rule.browser {
             Some(browser) => {
-                let name = browsers
+                let name = all_browsers
                     .iter()
-                    .find(|b| {
-                        b.desktop_file == browser.desktop_file
-                            && b.profile_args.as_deref() == browser.args.as_deref()
-                    })
+                    .find(|b| b.answers_to(&browser.desktop_file, browser.args.as_deref()))
                     .map(|b| b.display_name.as_str())
                     .unwrap_or(&browser.desktop_file);
                 if is_stale {
@@ -190,7 +189,15 @@ fn show_add_rule_dialog(
         existing.map(|r| r.pattern.as_str()).unwrap_or("")
     );
 
-    // Browser list: "Always show picker" + all detected browsers
+    // Browser list: "Always show picker" + all detected browsers, and the
+    // rule's own browser even if it is hidden
+    let current = existing.and_then(|r| r.browser.clone());
+    let all_browsers = silo_core::browser::with_names_and_custom(
+        silo_core::browser::discover(),
+        &config::load(),
+    );
+    let (browsers, current_at) =
+        silo_core::browser::rule_choices(browsers, &all_browsers, current.as_ref());
     let browser_names: Vec<String> = std::iter::once("Always show picker".to_string())
         .chain(browsers.iter().map(|b| b.display_name.clone()))
         .collect();
@@ -203,14 +210,9 @@ fn show_add_rule_dialog(
         .build();
 
     // Pre-select browser if editing
-    if let Some(rule) = existing
-        && let Some(ref browser) = rule.browser
-        && let Some(pos) = browsers.iter().position(|b| {
-            b.desktop_file == browser.desktop_file
-                && b.profile_args.as_deref() == browser.args.as_deref()
-        }) {
-            browser_row.set_selected(pos as u32 + 1);
-        }
+    if let Some(at) = current_at {
+        browser_row.set_selected(at as u32 + 1);
+    }
 
     let hint = gtk::Label::builder()
         .label("e.g. github.com, *.corp.com, github.com/gist")
@@ -246,7 +248,7 @@ fn show_add_rule_dialog(
 
     let pattern_ref = pattern_row.clone();
     let browser_ref = browser_row.clone();
-    let browsers_clone = browsers.to_vec();
+    let browsers_clone = browsers;
     let old_pattern = existing.map(|r| r.pattern.clone());
     let window_ref = window.clone();
 
@@ -268,6 +270,9 @@ fn show_add_rule_dialog(
         let selected = browser_ref.selected();
         let browser = if selected == 0 {
             None
+        } else if current_at.is_some_and(|at| at + 1 == selected as usize) {
+            // not changed: keep it exactly as it was saved
+            current.clone()
         } else {
             browsers_clone.get(selected as usize - 1).map(|b| BrowserRef {
                 desktop_file: b.desktop_file.clone(),
@@ -603,17 +608,7 @@ pub fn show_on_page(
         let mut b = silo_core::browser::discover();
         // Apply same ordering as the picker so the settings list matches
         if !config.browser_order.is_empty() {
-            b.sort_by_key(|e| {
-                let ref_key = config::BrowserRef {
-                    desktop_file: e.desktop_file.clone(),
-                    args: e.profile_args.clone(),
-                };
-                config
-                    .browser_order
-                    .iter()
-                    .position(|o| o == &ref_key)
-                    .unwrap_or(usize::MAX)
-            });
+            b.sort_by_key(|e| e.order_in(&config.browser_order));
         }
         b
     };
@@ -642,11 +637,10 @@ pub fn show_on_page(
 
     let browser_count = all_browsers.len();
     for (idx, entry) in all_browsers.iter().enumerate() {
-        let is_hidden = config.browser_overrides.iter().any(|o| {
-            o.desktop_file == entry.desktop_file
-                && o.profile_args.as_deref() == entry.profile_args.as_deref()
-                && o.hidden
-        });
+        let is_hidden = config
+            .browser_overrides
+            .iter()
+            .any(|o| o.hidden && entry.answers_to(&o.desktop_file, o.profile_args.as_deref()));
 
         let row = adw::ActionRow::builder()
             .title(&entry.display_name)
@@ -663,21 +657,21 @@ pub fn show_on_page(
             .active(!is_hidden)
             .build();
 
-        let desktop_file = entry.desktop_file.clone();
-        let profile_args = entry.profile_args.clone();
+        let toggled = entry.clone();
         toggle.connect_active_notify(move |toggle| {
             let mut config = config::load();
             let hidden = !toggle.is_active();
 
-            if let Some(ov) = config.browser_overrides.iter_mut().find(|o| {
-                o.desktop_file == desktop_file
-                    && o.profile_args.as_deref() == profile_args.as_deref()
-            }) {
+            if let Some(ov) = config
+                .browser_overrides
+                .iter_mut()
+                .find(|o| toggled.answers_to(&o.desktop_file, o.profile_args.as_deref()))
+            {
                 ov.hidden = hidden;
             } else if hidden {
                 config.browser_overrides.push(config::BrowserOverride {
-                    desktop_file: desktop_file.clone(),
-                    profile_args: profile_args.clone(),
+                    desktop_file: toggled.desktop_file.clone(),
+                    profile_args: toggled.profile_args.clone(),
                     display_name: None,
                     hidden,
                 });
@@ -839,10 +833,10 @@ pub fn show_on_page(
 
     if !config.always_ask
         && let Some(ref fb) = config.fallback_browser
-            && let Some(pos) = browsers.iter().position(|b| {
-                b.desktop_file == fb.desktop_file
-                    && b.profile_args.as_deref() == fb.args.as_deref()
-            }) {
+            && let Some(pos) = browsers
+                .iter()
+                .position(|b| b.answers_to(&fb.desktop_file, fb.args.as_deref()))
+            {
                 unmatched_row.set_selected(pos as u32 + 1);
             }
 
@@ -995,8 +989,8 @@ pub fn show_on_page(
                                 }
                                 if let Some(app) = win.application().and_downcast::<adw::Application>() {
                                     win.close();
-                                    let config = config::load();
-                                    let browsers = silo_core::browser::discover_with_config(&config);
+                                    // an imported file may be from an earlier version
+                                    let (config, browsers) = crate::app::load_config_and_browsers();
                                     show_on_page(&app, &config, &browsers, Some("rules"));
                                 } else {
                                     win.close();

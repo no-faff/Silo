@@ -1,5 +1,7 @@
 use adw::prelude::*;
 use gtk::gio;
+use silo_core::browser::BrowserEntry;
+use silo_core::config::Config;
 
 pub const APP_ID: &str = "com.nofaff.Silo";
 
@@ -71,14 +73,24 @@ fn on_command_line(
     gtk::glib::ExitCode::SUCCESS
 }
 
+/// The config and the browsers as the picker lists them, with settings saved by
+/// an earlier version brought up to date.
+pub fn load_config_and_browsers() -> (Config, Vec<BrowserEntry>) {
+    let (config, detected) = silo_core::migrate::load_and_detect(
+        &silo_core::config::config_path(),
+        silo_core::browser::discover,
+    );
+    let browsers = silo_core::browser::with_config(detected, &config);
+    (config, browsers)
+}
+
 fn show_settings_or_first_run(app: &adw::Application, then_url: Option<String>) {
     if !silo_core::config::exists() {
         crate::first_run::show(app, then_url);
         return;
     }
 
-    let config = silo_core::config::load();
-    let browsers = silo_core::browser::discover_with_config(&config);
+    let (config, browsers) = load_config_and_browsers();
     crate::settings::show(app, &config, &browsers);
 }
 
@@ -95,7 +107,6 @@ fn handle_url(app: &adw::Application, url: &str) {
         return;
     }
 
-    let config = silo_core::config::load();
     let processed = silo_core::url::process_url(url);
 
     let is_file_url = url.starts_with("file://");
@@ -105,7 +116,7 @@ fn handle_url(app: &adw::Application, url: &str) {
         return;
     }
 
-    let browsers = silo_core::browser::discover_with_config(&config);
+    let (config, browsers) = load_config_and_browsers();
 
     if browsers.is_empty() {
         show_error_dialog(app, "No browsers found", "Install a browser and try again.");
@@ -145,10 +156,10 @@ fn handle_url(app: &adw::Application, url: &str) {
             match &rule.browser {
                 Some(browser) => {
                     // Normal rule: launch matching browser
-                    if let Some(entry) = browsers.iter().find(|b| {
-                        b.desktop_file == browser.desktop_file
-                            && b.profile_args.as_deref() == browser.args.as_deref()
-                    }) {
+                    if let Some(entry) = browsers
+                        .iter()
+                        .find(|b| b.answers_to(&browser.desktop_file, browser.args.as_deref()))
+                    {
                         if let Err(e) = silo_core::launcher::launch(entry, launch_url) {
                             eprintln!("silo: {e}");
                         }
@@ -164,10 +175,10 @@ fn handle_url(app: &adw::Application, url: &str) {
 
     if !config.always_ask
         && let Some(ref fallback) = config.fallback_browser
-            && let Some(entry) = browsers.iter().find(|b| {
-                b.desktop_file == fallback.desktop_file
-                    && b.profile_args.as_deref() == fallback.args.as_deref()
-            }) {
+            && let Some(entry) = browsers
+                .iter()
+                .find(|b| b.answers_to(&fallback.desktop_file, fallback.args.as_deref()))
+            {
                 if let Err(e) = silo_core::launcher::launch(entry, launch_url) {
                     eprintln!("silo: {e}");
                 }
