@@ -20,15 +20,68 @@ fn save_browser_order_swapped(browsers: &[BrowserEntry], a: usize, b: usize) {
     }
 }
 
+/// The rules on the Rules page, with the box that filters them. They are
+/// listed again in place after each change.
+#[derive(Clone)]
+struct RulesList {
+    window: adw::PreferencesWindow,
+    browsers: Rc<Vec<BrowserEntry>>,
+    search: gtk::SearchEntry,
+    /// Holds the rows. They are added to a preferences group directly so that
+    /// the Settings window's own search finds them.
+    group: adw::PreferencesGroup,
+    rows: Rc<RefCell<Vec<RuleRow>>>,
+    no_match: adw::ActionRow,
+}
+
+struct RuleRow {
+    row: adw::ActionRow,
+    /// None for the "No rules yet" row
+    text: Option<(String, String)>,
+    arrows: Vec<gtk::Button>,
+}
+
+/// The heading with the filter box, and the group holding the rules.
 fn build_rules_group(
     browsers: &[BrowserEntry],
-    config: &Config,
     window: &adw::PreferencesWindow,
-) -> adw::PreferencesGroup {
+) -> (adw::PreferencesGroup, RulesList) {
     let rules_group = adw::PreferencesGroup::builder()
         .title("Domain rules")
         .description("Links matching these rules skip the picker and open in the assigned browser.")
         .build();
+
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Filter rules")
+        .build();
+
+    let no_match = adw::ActionRow::builder()
+        .title("No matching rules")
+        .visible(false)
+        .build();
+
+    let rules = RulesList {
+        window: window.clone(),
+        browsers: Rc::new(browsers.to_vec()),
+        search: search.clone(),
+        group: adw::PreferencesGroup::new(),
+        rows: Rc::default(),
+        no_match,
+    };
+    rules.group.add(&rules.no_match);
+
+    let rules_for_search = rules.clone();
+    search.connect_search_changed(move |_| rules_for_search.apply_filter());
+
+    // Esc empties the box, and closes Settings once it is empty
+    let window_for_stop = window.clone();
+    search.connect_stop_search(move |search| {
+        if search.text().is_empty() {
+            window_for_stop.close();
+        } else {
+            search.set_text("");
+        }
+    });
 
     // "Add" button in group header
     let add_btn = gtk::Button::builder()
@@ -38,148 +91,171 @@ fn build_rules_group(
         .valign(gtk::Align::Center)
         .build();
 
-    let browsers_for_add = browsers.to_vec();
-    let window_for_add = window.clone();
-    add_btn.connect_clicked(move |_| {
-        show_add_rule_dialog(&window_for_add, &browsers_for_add, None);
-    });
+    let rules_for_add = rules.clone();
+    add_btn.connect_clicked(move |_| show_add_rule_dialog(&rules_for_add, None));
     rules_group.set_header_suffix(Some(&add_btn));
 
-    // hidden and hand-added browsers still count as found
-    let all_browsers =
-        silo_core::browser::with_names_and_custom(silo_core::browser::discover(), config);
-    let stale_rules = silo_core::rule::find_stale_rules(&config.rules, &all_browsers);
+    rules_group.add(&search);
+    rules.refill();
 
-    let rule_count = config.rules.len();
-    for (idx, rule) in config.rules.iter().enumerate() {
-        let is_stale = stale_rules.iter().any(|s| std::ptr::eq(*s, rule));
-
-        let browser_name = match &rule.browser {
-            Some(browser) => {
-                let name = all_browsers
-                    .iter()
-                    .find(|b| b.answers_to(&browser.desktop_file, browser.args.as_deref()))
-                    .map(|b| b.display_name.as_str())
-                    .unwrap_or(&browser.desktop_file);
-                if is_stale {
-                    format!("{name} (not found)")
-                } else {
-                    name.to_string()
-                }
-            }
-            None => "Always show picker".to_string(),
-        };
-
-        let row = adw::ActionRow::builder()
-            .title(&rule.pattern)
-            .subtitle(&browser_name)
-            .activatable(true)
-            .build();
-
-        if is_stale {
-            let warning = gtk::Image::from_icon_name("dialog-warning-symbolic");
-            warning.add_css_class("warning");
-            row.add_suffix(&warning);
-        }
-
-        let delete_btn = gtk::Button::builder()
-            .icon_name("user-trash-symbolic")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
-
-        let pattern_for_delete = rule.pattern.clone();
-        let group_ref = rules_group.clone();
-        let row_ref = row.clone();
-        delete_btn.connect_clicked(move |_| {
-            let mut config = config::load();
-            config.rules.retain(|r| r.pattern != pattern_for_delete);
-            if let Err(e) = config::save(&config) {
-                eprintln!("silo: failed to save config: {e}");
-            }
-            group_ref.remove(&row_ref);
-        });
-
-        // Click row to edit
-        let browsers_for_edit = browsers.to_vec();
-        let window_for_edit = window.clone();
-        let rule_for_edit = rule.clone();
-        row.connect_activated(move |_| {
-            show_add_rule_dialog(&window_for_edit, &browsers_for_edit, Some(&rule_for_edit));
-        });
-
-        // Move up
-        let up_btn = gtk::Button::builder()
-            .icon_name("go-up-symbolic")
-            .css_classes(["flat", "reorder-btn"])
-            .valign(gtk::Align::Center)
-            .tooltip_text("Move up (higher priority)")
-            .sensitive(idx > 0)
-            .build();
-
-        if idx > 0 {
-            let moved = rule.pattern.clone();
-            let app_ref = window.application().and_downcast::<adw::Application>().unwrap();
-            let win_ref = window.clone();
-            up_btn.connect_clicked(move |_| {
-                let mut config = config::load();
-                silo_core::rule::move_rule(&mut config.rules, &moved, true);
-                if let Err(e) = config::save(&config) {
-                    eprintln!("silo: failed to save config: {e}");
-                }
-                win_ref.destroy();
-                let browsers = silo_core::browser::discover_with_config(&config);
-                show_on_page(&app_ref, &config, &browsers, Some("rules"));
-            });
-        }
-        row.add_suffix(&up_btn);
-
-        // Move down
-        let down_btn = gtk::Button::builder()
-            .icon_name("go-down-symbolic")
-            .css_classes(["flat", "reorder-btn"])
-            .valign(gtk::Align::Center)
-            .tooltip_text("Move down (lower priority)")
-            .sensitive(idx < rule_count - 1)
-            .build();
-
-        if idx < rule_count - 1 {
-            let moved = rule.pattern.clone();
-            let app_ref = window.application().and_downcast::<adw::Application>().unwrap();
-            let win_ref = window.clone();
-            down_btn.connect_clicked(move |_| {
-                let mut config = config::load();
-                silo_core::rule::move_rule(&mut config.rules, &moved, false);
-                if let Err(e) = config::save(&config) {
-                    eprintln!("silo: failed to save config: {e}");
-                }
-                win_ref.destroy();
-                let browsers = silo_core::browser::discover_with_config(&config);
-                show_on_page(&app_ref, &config, &browsers, Some("rules"));
-            });
-        }
-        row.add_suffix(&down_btn);
-
-        row.add_suffix(&delete_btn);
-        rules_group.add(&row);
-    }
-
-    if config.rules.is_empty() {
-        let empty_row = adw::ActionRow::builder()
-            .title("No rules yet")
-            .subtitle("Add one above or click 'Always' in the picker")
-            .build();
-        rules_group.add(&empty_row);
-    }
-
-    rules_group
+    (rules_group, rules)
 }
 
-fn show_add_rule_dialog(
-    window: &adw::PreferencesWindow,
-    browsers: &[BrowserEntry],
-    existing: Option<&Rule>,
-) {
+impl RulesList {
+    /// Lists the rules as they are saved now, keeping the filter.
+    fn refill(&self) {
+        for old in self.rows.take() {
+            self.group.remove(&old.row);
+        }
+        self.group.remove(&self.no_match);
+
+        let config = config::load();
+
+        // hidden and hand-added browsers still count as found
+        let all_browsers =
+            silo_core::browser::with_names_and_custom(silo_core::browser::discover(), &config);
+        let stale_rules = silo_core::rule::find_stale_rules(&config.rules, &all_browsers);
+
+        let rule_count = config.rules.len();
+        for (idx, rule) in config.rules.iter().enumerate() {
+            let is_stale = stale_rules.iter().any(|s| std::ptr::eq(*s, rule));
+
+            let browser_name = match &rule.browser {
+                Some(browser) => {
+                    let name = all_browsers
+                        .iter()
+                        .find(|b| b.answers_to(&browser.desktop_file, browser.args.as_deref()))
+                        .map(|b| b.display_name.as_str())
+                        .unwrap_or(&browser.desktop_file);
+                    if is_stale {
+                        format!("{name} (not found)")
+                    } else {
+                        name.to_string()
+                    }
+                }
+                None => "Always show picker".to_string(),
+            };
+
+            // plain text: a pattern may hold an "&"
+            let row = adw::ActionRow::builder()
+                .use_markup(false)
+                .title(&rule.pattern)
+                .subtitle(&browser_name)
+                .activatable(true)
+                .build();
+
+            if is_stale {
+                let warning = gtk::Image::from_icon_name("dialog-warning-symbolic");
+                warning.add_css_class("warning");
+                row.add_suffix(&warning);
+            }
+
+            // Click row to edit
+            let rules = self.clone();
+            let rule_for_edit = rule.clone();
+            row.connect_activated(move |_| {
+                show_add_rule_dialog(&rules, Some((idx, &rule_for_edit)));
+            });
+
+            let up = self.arrow(idx, rule, true, idx > 0);
+            let down = self.arrow(idx, rule, false, idx + 1 < rule_count);
+            row.add_suffix(&up);
+            row.add_suffix(&down);
+
+            let delete_btn = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Delete rule")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let rules = self.clone();
+            let rule_for_delete = rule.clone();
+            delete_btn.connect_clicked(move |_| {
+                rules.change(|list| {
+                    silo_core::rule::delete_rule(list, idx, &rule_for_delete);
+                });
+            });
+            row.add_suffix(&delete_btn);
+
+            self.group.add(&row);
+            self.rows.borrow_mut().push(RuleRow {
+                row,
+                text: Some((rule.pattern.clone(), browser_name)),
+                arrows: vec![up, down],
+            });
+        }
+
+        if config.rules.is_empty() {
+            let row = adw::ActionRow::builder()
+                .title("No rules yet")
+                .subtitle("Add one above or click 'Always' in the picker")
+                .build();
+            self.group.add(&row);
+            self.rows.borrow_mut().push(RuleRow {
+                row,
+                text: None,
+                arrows: Vec::new(),
+            });
+        }
+
+        self.group.add(&self.no_match);
+        self.apply_filter();
+    }
+
+    fn arrow(&self, idx: usize, rule: &Rule, up: bool, sensitive: bool) -> gtk::Button {
+        let (icon, tooltip) = if up {
+            ("go-up-symbolic", "Move up (higher priority)")
+        } else {
+            ("go-down-symbolic", "Move down (lower priority)")
+        };
+        let button = gtk::Button::builder()
+            .icon_name(icon)
+            .css_classes(["flat", "reorder-btn"])
+            .valign(gtk::Align::Center)
+            .tooltip_text(tooltip)
+            .sensitive(sensitive)
+            .build();
+
+        let rules = self.clone();
+        let rule = rule.clone();
+        button.connect_clicked(move |_| {
+            rules.change(|list| silo_core::rule::move_rule(list, idx, &rule, up));
+        });
+        button
+    }
+
+    /// Saves a change to the rules and lists them again.
+    fn change(&self, edit: impl FnOnce(&mut Vec<Rule>)) {
+        let mut config = config::load();
+        edit(&mut config.rules);
+        if let Err(e) = config::save(&config) {
+            eprintln!("silo: failed to save config: {e}");
+        }
+        self.refill();
+    }
+
+    /// Moving a rule past ones that are filtered out would look like nothing
+    /// happening, so the arrows go while the box holds text.
+    fn apply_filter(&self) {
+        let filter = self.search.text();
+        let filtering = !filter.trim().is_empty();
+        let mut any = false;
+        for rule in self.rows.borrow().iter() {
+            let shown = rule.text.as_ref().is_none_or(|(pattern, browser)| {
+                silo_core::rule::matches_filter(pattern, browser, &filter)
+            });
+            rule.row.set_visible(shown);
+            any |= shown;
+            for arrow in &rule.arrows {
+                arrow.set_visible(!filtering);
+            }
+        }
+        self.no_match.set_visible(!any);
+    }
+}
+
+fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
+    let existing = editing.map(|(_, rule)| rule);
     let heading = if existing.is_some() { "Edit rule" } else { "Add rule" };
 
     let pattern_row = adw::EntryRow::builder()
@@ -197,7 +273,7 @@ fn show_add_rule_dialog(
         &config::load(),
     );
     let (browsers, current_at) =
-        silo_core::browser::rule_choices(browsers, &all_browsers, current.as_ref());
+        silo_core::browser::rule_choices(&rules.browsers, &all_browsers, current.as_ref());
     let browser_names: Vec<String> = std::iter::once("Always show picker".to_string())
         .chain(browsers.iter().map(|b| b.display_name.clone()))
         .collect();
@@ -249,8 +325,8 @@ fn show_add_rule_dialog(
     let pattern_ref = pattern_row.clone();
     let browser_ref = browser_row.clone();
     let browsers_clone = browsers;
-    let old_pattern = existing.map(|r| r.pattern.clone());
-    let window_ref = window.clone();
+    let editing = editing.map(|(at, rule)| (at, rule.clone()));
+    let rules_ref = rules.clone();
 
     dialog.connect_response(None, move |_, response| {
         if response == "cancel" {
@@ -280,28 +356,18 @@ fn show_add_rule_dialog(
             })
         };
 
-        let mut config = config::load();
-
-        silo_core::rule::put_rule(
-            &mut config.rules,
-            old_pattern.as_deref(),
-            Rule { pattern, browser },
-        );
-
-        if let Err(e) = config::save(&config) {
-            eprintln!("silo: failed to save config: {e}");
+        // a saved rule the filter would hide looks as if it was not saved
+        let filter = rules_ref.search.text();
+        if !silo_core::rule::matches_filter(&pattern, &browser_names[selected as usize], &filter) {
+            rules_ref.search.set_text("");
         }
-
-        if let Some(app) = window_ref.application().and_downcast::<adw::Application>() {
-            // close() would only close the dialog that is still up
-            window_ref.destroy();
-            let config = config::load();
-            let browsers = silo_core::browser::discover_with_config(&config);
-            show_on_page(&app, &config, &browsers, Some("rules"));
-        }
+        let editing = editing.as_ref().map(|(at, rule)| (*at, rule));
+        rules_ref.change(|list| {
+            silo_core::rule::put_rule(list, editing, Rule { pattern, browser });
+        });
     });
 
-    dialog.present(Some(window));
+    dialog.present(Some(&rules.window));
 }
 
 fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
@@ -867,12 +933,11 @@ pub fn show_on_page(
     rules_page.add(&unmatched_group);
 
     // Domain rules
-    let rules_group = build_rules_group(browsers, config, &window);
+    let (rules_group, rules_list) = build_rules_group(browsers, &window);
+    let refresh_list = rules_list.clone();
     rules_page.add(&rules_group);
+    rules_page.add(&rules_list.group);
 
-    let current_rules_group = Rc::new(RefCell::new(rules_group));
-
-    // Suspend rules
     let suspend_group = adw::PreferencesGroup::new();
 
     let suspend_row = adw::SwitchRow::builder()
@@ -1317,6 +1382,16 @@ pub fn show_on_page(
     window.add(&about_page);
     window.add(&uninstall_page);
 
+    // The cursor goes to the filter box whenever the Rules page comes up
+    window.connect_visible_page_name_notify(move |win| {
+        if win.visible_page_name().as_deref() == Some("rules") {
+            let search = rules_list.search.clone();
+            gtk::glib::idle_add_local_once(move || {
+                search.grab_focus();
+            });
+        }
+    });
+
     // Show the requested page, welcome if not registered, browsers otherwise
     if let Some(name) = page {
         window.set_visible_page_name(name);
@@ -1328,25 +1403,11 @@ pub fn show_on_page(
 
     // Refresh rules when window regains focus
     {
-        let rules_page = rules_page.clone();
-        let current_rules_group = current_rules_group.clone();
-        let suspend_group = suspend_group.clone();
-        let config_group = config_group.clone();
-        let browsers = browsers.to_vec();
+        let rules_list = refresh_list.clone();
         window.connect_notify_local(Some("is-active"), move |win, _| {
-            if !win.is_active() {
-                return;
+            if win.is_active() {
+                rules_list.refill();
             }
-            let config = config::load();
-            let old_group = current_rules_group.borrow().clone();
-            rules_page.remove(&old_group);
-            rules_page.remove(&suspend_group);
-            rules_page.remove(&config_group);
-            let new_group = build_rules_group(&browsers, &config, win);
-            rules_page.add(&new_group);
-            rules_page.add(&suspend_group);
-            rules_page.add(&config_group);
-            *current_rules_group.borrow_mut() = new_group;
         });
     }
 

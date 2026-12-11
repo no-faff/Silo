@@ -124,32 +124,64 @@ pub fn destination(
     config.fallback_browser.as_ref().and_then(find)
 }
 
-/// Saves `new` where the rule called `replacing` is, or the one with the same
-/// pattern, as the order of rules is their priority. Otherwise adds it last.
-pub fn put_rule(rules: &mut Vec<Rule>, replacing: Option<&str>, new: Rule) {
-    let old = replacing.unwrap_or(&new.pattern);
-    let at = rules
-        .iter()
-        .position(|r| r.pattern == old)
-        .or_else(|| rules.iter().position(|r| r.pattern == new.pattern));
+/// Adds `new`, or saves it over the rule being edited, which was listed at
+/// the given place. An edit keeps its place in the list.
+pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rule) {
+    let edited = editing.and_then(|(at, rule)| position_of(rules, at, rule));
+    if let Some(at) = edited
+        && rules[at].pattern == new.pattern
+    {
+        rules[at] = new;
+        return;
+    }
+    let at = edited.or_else(|| rules.iter().position(|r| r.pattern == new.pattern));
+    if let Some(at) = edited {
+        rules.remove(at);
+    }
     // a pattern has one rule
     let before = at.map_or(rules.len(), |at| {
-        rules[..at].iter().filter(|r| r.pattern != new.pattern).count()
+        rules[..at.min(rules.len())]
+            .iter()
+            .filter(|r| r.pattern != new.pattern)
+            .count()
     });
-    rules.retain(|r| r.pattern != old && r.pattern != new.pattern);
+    rules.retain(|r| r.pattern != new.pattern);
     rules.insert(before.min(rules.len()), new);
 }
 
-/// Moves the rule for `pattern` one place up or down, if there is one to swap
-/// it with.
-pub fn move_rule(rules: &mut [Rule], pattern: &str, up: bool) {
-    let Some(at) = rules.iter().position(|r| r.pattern == pattern) else {
+/// Where `rule` is now: `at`, where it was listed, unless the list has changed
+/// since. Two rules can share a pattern in a hand-edited config.
+fn position_of(rules: &[Rule], at: usize, rule: &Rule) -> Option<usize> {
+    if rules.get(at) == Some(rule) {
+        Some(at)
+    } else {
+        rules.iter().position(|r| r == rule)
+    }
+}
+
+/// Moves a rule one place up or down, if there is one to swap it with.
+pub fn move_rule(rules: &mut [Rule], at: usize, rule: &Rule, up: bool) {
+    let Some(at) = position_of(rules, at, rule) else {
         return;
     };
     let to = if up { at.checked_sub(1) } else { Some(at + 1) };
     if let Some(to) = to.filter(|&to| to < rules.len()) {
         rules.swap(at, to);
     }
+}
+
+/// Removes that one rule.
+pub fn delete_rule(rules: &mut Vec<Rule>, at: usize, rule: &Rule) {
+    if let Some(at) = position_of(rules, at, rule) {
+        rules.remove(at);
+    }
+}
+
+/// Whether the Rules page's filter box leaves a rule listed: its pattern or its
+/// browser line holds the text, whatever the case.
+pub fn matches_filter(pattern: &str, browser_line: &str, filter: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    pattern.to_lowercase().contains(&filter) || browser_line.to_lowercase().contains(&filter)
 }
 
 #[cfg(test)]
@@ -472,7 +504,7 @@ mod tests {
     fn an_edited_rule_keeps_its_place() {
         let mut rules = vec![rule("a.com"), rule("b.com"), rule("c.com")];
 
-        put_rule(&mut rules, Some("b.com"), exception_rule("b.com"));
+        put_rule(&mut rules, Some((1, &rule("b.com"))), exception_rule("b.com"));
 
         assert_eq!(patterns(&rules), ["a.com", "b.com", "c.com"]);
         assert!(rules[1].browser.is_none());
@@ -482,7 +514,7 @@ mod tests {
     fn a_renamed_rule_keeps_its_place_and_replaces_any_with_the_new_pattern() {
         let mut rules = vec![rule("a.com"), rule("b.com"), rule("c.com")];
 
-        put_rule(&mut rules, Some("b.com"), rule("a.com"));
+        put_rule(&mut rules, Some((1, &rule("b.com"))), rule("a.com"));
 
         assert_eq!(patterns(&rules), ["a.com", "c.com"]);
     }
@@ -498,16 +530,32 @@ mod tests {
         assert!(rules[0].browser.is_none());
     }
 
+    #[test]
+    fn editing_one_of_two_alike_patterns_leaves_the_other() {
+        let picker = exception_rule("a.com");
+        let start = vec![rule("a.com"), rule("b.com"), picker.clone()];
+
+        // saved without changes
+        let mut rules = start.clone();
+        put_rule(&mut rules, Some((2, &picker)), picker.clone());
+        assert_eq!(rules, start);
+
+        // renamed
+        let mut rules = start.clone();
+        put_rule(&mut rules, Some((2, &picker)), exception_rule("c.com"));
+        assert_eq!(rules, [rule("a.com"), rule("b.com"), exception_rule("c.com")]);
+    }
+
     // -- moving a rule --
 
     #[test]
-    fn a_rule_is_moved_by_its_pattern() {
+    fn a_rule_is_moved_from_where_it_is() {
         let mut rules = vec![rule("b.com"), rule("c.com")];
 
-        move_rule(&mut rules, "b.com", false);
+        move_rule(&mut rules, 0, &rule("b.com"), false);
         assert_eq!(patterns(&rules), ["c.com", "b.com"]);
 
-        move_rule(&mut rules, "b.com", true);
+        move_rule(&mut rules, 1, &rule("b.com"), true);
         assert_eq!(patterns(&rules), ["b.com", "c.com"]);
     }
 
@@ -515,10 +563,46 @@ mod tests {
     fn moving_past_either_end_or_a_rule_that_is_gone_does_nothing() {
         let mut rules = vec![rule("b.com"), rule("c.com")];
 
-        move_rule(&mut rules, "b.com", true);
-        move_rule(&mut rules, "c.com", false);
-        move_rule(&mut rules, "a.com", false);
+        move_rule(&mut rules, 0, &rule("b.com"), true);
+        move_rule(&mut rules, 1, &rule("c.com"), false);
+        move_rule(&mut rules, 0, &rule("a.com"), false);
 
         assert_eq!(patterns(&rules), ["b.com", "c.com"]);
+    }
+
+    #[test]
+    fn the_second_of_two_alike_patterns_is_the_one_moved_or_deleted() {
+        let picker = Rule { pattern: "a.com".to_string(), browser: None };
+        let start = vec![rule("a.com"), rule("b.com"), picker.clone()];
+
+        let mut rules = start.clone();
+        move_rule(&mut rules, 2, &picker, true);
+        assert_eq!(rules, [rule("a.com"), picker.clone(), rule("b.com")]);
+
+        let mut rules = start.clone();
+        delete_rule(&mut rules, 2, &picker);
+        assert_eq!(rules, [rule("a.com"), rule("b.com")]);
+    }
+
+    #[test]
+    fn a_rule_that_shifted_since_it_was_listed_is_still_found() {
+        let mut rules = vec![rule("b.com"), rule("c.com")];
+
+        delete_rule(&mut rules, 5, &rule("c.com"));
+        assert_eq!(patterns(&rules), ["b.com"]);
+
+        delete_rule(&mut rules, 0, &rule("gone.com"));
+        assert_eq!(patterns(&rules), ["b.com"]);
+    }
+
+    #[test]
+    fn the_filter_looks_at_the_pattern_and_the_browser_line() {
+        assert!(matches_filter("community.chocolatey.org", "Brave", "choc"));
+        assert!(matches_filter("example.com", "Vivaldi - Work", "vivaldi - work"));
+        assert!(matches_filter("GitHub.com", "Brave", "github"));
+        assert!(matches_filter("example.com", "Brave", "  "));
+        assert!(!matches_filter("example.com", "Brave", "choc"));
+        // not across the two lines
+        assert!(!matches_filter("example.com", "Brave", "combrave"));
     }
 }
