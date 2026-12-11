@@ -768,7 +768,12 @@ pub fn show_on_page(
             .build();
 
         let toggled = entry.clone();
+        let reverting = Rc::new(std::cell::Cell::new(false));
+        let saved = Rc::new(std::cell::Cell::new(!is_hidden));
         toggle.connect_active_notify(move |toggle| {
+            if reverting.get() {
+                return;
+            }
             let mut config = config::load();
             let hidden = !toggle.is_active();
 
@@ -791,7 +796,18 @@ pub fn show_on_page(
                 o.hidden || o.display_name.is_some()
             });
 
-            crate::app::save_config(&config);
+            // a change that was not saved is put back
+            if crate::app::save_config(&config) {
+                saved.set(!hidden);
+            } else {
+                // once the switch has finished changing
+                let (toggle, reverting, saved) = (toggle.clone(), reverting.clone(), saved.clone());
+                gtk::glib::idle_add_local_once(move || {
+                    reverting.set(true);
+                    toggle.set_active(saved.get());
+                    reverting.set(false);
+                });
+            }
         });
         row.add_suffix(&toggle);
 
@@ -897,8 +913,9 @@ pub fn show_on_page(
         delete_btn.connect_clicked(move |_| {
             let mut config = config::load();
             config.custom_browsers.retain(|cb| !(cb.name == name_for_del && cb.command == cmd_for_del));
-            crate::app::save_config(&config);
-            group_for_del.remove(&row_ref);
+            if crate::app::save_config(&config) {
+                group_for_del.remove(&row_ref);
+            }
         });
 
         row.add_suffix(&delete_btn);
@@ -955,7 +972,12 @@ pub fn show_on_page(
         unmatched_row.set_selected(at as u32 + 1);
     }
 
+    let shown = Rc::new(std::cell::Cell::new(unmatched_row.selected()));
+    let reverting = Rc::new(std::cell::Cell::new(false));
     unmatched_row.connect_selected_notify(move |row| {
+        if reverting.get() {
+            return;
+        }
         let mut config = config::load();
         let selected = row.selected();
         if selected == 0 {
@@ -970,7 +992,17 @@ pub fn show_on_page(
                 }
             });
         }
-        crate::app::save_config(&config);
+        // a change that was not saved is put back
+        if crate::app::save_config(&config) {
+            shown.set(selected);
+        } else {
+            let (row, shown, reverting) = (row.clone(), shown.clone(), reverting.clone());
+            gtk::glib::idle_add_local_once(move || {
+                reverting.set(true);
+                row.set_selected(shown.get());
+                reverting.set(false);
+            });
+        }
     });
 
     unmatched_group.add(&unmatched_row);
@@ -991,10 +1023,25 @@ pub fn show_on_page(
         .build();
 
     let window_for_suspend = window.clone();
+    let reverting = Rc::new(std::cell::Cell::new(false));
+    let saved = Rc::new(std::cell::Cell::new(config.rules_suspended));
     suspend_row.connect_active_notify(move |row| {
+        if reverting.get() {
+            return;
+        }
         let mut config = config::load();
         config.rules_suspended = row.is_active();
-        crate::app::save_config(&config);
+        // a change that was not saved is put back
+        if crate::app::save_config(&config) {
+            saved.set(config.rules_suspended);
+        } else {
+            let (row, reverting, saved) = (row.clone(), reverting.clone(), saved.clone());
+            gtk::glib::idle_add_local_once(move || {
+                reverting.set(true);
+                row.set_active(saved.get());
+                reverting.set(false);
+            });
+        }
         let _ = &window_for_suspend;
     });
 
