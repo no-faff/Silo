@@ -127,7 +127,7 @@ fn build_rules_group(
                 if let Err(e) = config::save(&config) {
                     eprintln!("silo: failed to save config: {e}");
                 }
-                win_ref.close();
+                win_ref.destroy();
                 let browsers = silo_core::browser::discover_with_config(&config);
                 show_on_page(&app_ref, &config, &browsers, Some("rules"));
             });
@@ -153,7 +153,7 @@ fn build_rules_group(
                 if let Err(e) = config::save(&config) {
                     eprintln!("silo: failed to save config: {e}");
                 }
-                win_ref.close();
+                win_ref.destroy();
                 let browsers = silo_core::browser::discover_with_config(&config);
                 show_on_page(&app_ref, &config, &browsers, Some("rules"));
             });
@@ -548,7 +548,7 @@ pub fn show_on_page(
                             }
                             let _ = config::save(&config);
                             // Reopen settings - it'll show the "all set" state
-                            win.close();
+                            win.destroy();
                             let config = config::load();
                             let browsers = silo_core::browser::discover_with_config(&config);
                             show_on_page(&app, &config, &browsers, Some("welcome"));
@@ -627,7 +627,7 @@ pub fn show_on_page(
     let window_for_refresh = window.clone();
     let app_for_refresh = app.clone();
     refresh_btn.connect_clicked(move |_| {
-        window_for_refresh.close();
+        window_for_refresh.destroy();
         let config = config::load();
         let browsers = silo_core::browser::discover_with_config(&config);
         show_on_page(&app_for_refresh, &config, &browsers, Some("browsers"));
@@ -702,7 +702,7 @@ pub fn show_on_page(
             let app_for_up = app.clone();
             up_btn.connect_clicked(move |_| {
                 save_browser_order_swapped(&all_b, move_idx, move_idx - 1);
-                win_for_up.close();
+                win_for_up.destroy();
                 let config = config::load();
                 let browsers = silo_core::browser::discover_with_config(&config);
                 show_on_page(&app_for_up, &config, &browsers, Some("browsers"));
@@ -726,7 +726,7 @@ pub fn show_on_page(
             let app_for_down = app.clone();
             down_btn.connect_clicked(move |_| {
                 save_browser_order_swapped(&all_b, move_idx, move_idx + 1);
-                win_for_down.close();
+                win_for_down.destroy();
                 let config = config::load();
                 let browsers = silo_core::browser::discover_with_config(&config);
                 show_on_page(&app_for_down, &config, &browsers, Some("browsers"));
@@ -990,12 +990,12 @@ pub fn show_on_page(
                                     eprintln!("silo: import save failed: {e}");
                                 }
                                 if let Some(app) = win.application().and_downcast::<adw::Application>() {
-                                    win.close();
+                                    win.destroy();
                                     // an imported file may be from an earlier version
                                     let (config, browsers) = crate::app::load_config_and_browsers();
                                     show_on_page(&app, &config, &browsers, Some("rules"));
                                 } else {
-                                    win.close();
+                                    win.destroy();
                                 }
                             });
                             confirm.present(Some(&win_ref));
@@ -1373,7 +1373,7 @@ pub fn show_on_page(
         let win_ref = win.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "close" {
-                win_ref.close();
+                win_ref.destroy();
             } else {
                 win_ref.set_visible_page_name("welcome");
             }
