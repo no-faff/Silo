@@ -227,18 +227,6 @@ pub fn discover() -> Vec<BrowserEntry> {
     entries
 }
 
-/// Returns the Flatpak app ID for a desktop file, if it looks like a Flatpak ID.
-/// Strips the `.desktop` suffix: `com.google.Chrome.desktop` -> `com.google.Chrome`.
-fn flatpak_id(desktop_id: &str) -> Option<&str> {
-    let id = desktop_id.strip_suffix(".desktop")?;
-    // Flatpak IDs have at least two dots (e.g. org.mozilla.firefox)
-    if id.matches('.').count() >= 2 {
-        Some(id)
-    } else {
-        None
-    }
-}
-
 /// Returns the snap package name for known snap browsers, if any.
 pub(crate) fn snap_name(desktop_id: &str) -> Option<&'static str> {
     let id = desktop_id.to_lowercase();
@@ -251,48 +239,47 @@ pub(crate) fn snap_name(desktop_id: &str) -> Option<&'static str> {
     }
 }
 
-/// Builds a list of candidate paths for a Chromium `Local State` file:
-/// standard, Flatpak and Snap locations.
+/// Builds a list of candidate paths for a Chromium `Local State` file, in the
+/// place the browser's install keeps its files: the standard config folder,
+/// the Flatpak app's own, or the Snap's own. Another install's folder is never
+/// listed, as it holds that install's profiles.
 fn chromium_local_state_paths(
     desktop_id: &str,
+    exec: &str,
     config_home: &std::path::Path,
     home: &std::path::Path,
 ) -> Vec<std::path::PathBuf> {
     let config_dirs = chromium_config_dirs(desktop_id);
-    let mut paths = Vec::new();
+    let join = |base: std::path::PathBuf| {
+        config_dirs
+            .iter()
+            .map(|dir_name| base.join(dir_name).join("Local State"))
+            .collect()
+    };
 
-    // Standard paths
-    for dir_name in &config_dirs {
-        paths.push(config_home.join(dir_name).join("Local State"));
+    match firefox::install_of(desktop_id, exec) {
+        // ~/.var/app/{flatpak_id}/config/{config_dir_name}/Local State
+        firefox::Install::Flatpak(app) => join(home.join(".var/app").join(app).join("config")),
+        // ~/snap/{snap_name}/common/{config_dir_name}/Local State
+        firefox::Install::Snap(snap) => join(home.join("snap").join(snap).join("common")),
+        firefox::Install::Native => join(config_home.to_path_buf()),
     }
+}
 
-    // Flatpak paths: ~/.var/app/{flatpak_id}/config/{config_dir_name}/Local State
-    if let Some(fp_id) = flatpak_id(desktop_id) {
-        for dir_name in &config_dirs {
-            paths.push(
-                home.join(".var/app")
-                    .join(fp_id)
-                    .join("config")
-                    .join(dir_name)
-                    .join("Local State"),
-            );
+/// The entries for a Chromium-family browser's profiles. Empty if none can be
+/// found.
+fn chromium_profile_entries(
+    de: &desktop::DesktopEntry,
+    config_home: &std::path::Path,
+    home: &std::path::Path,
+) -> Vec<BrowserEntry> {
+    for local_state in chromium_local_state_paths(&de.id, &de.exec, config_home, home) {
+        let profiles = detect_chromium_profiles(&local_state);
+        if !profiles.is_empty() {
+            return chromium_entries(de, profiles);
         }
     }
-
-    // Snap paths: ~/snap/{snap_name}/common/{config_dir_name}/Local State
-    if let Some(snap) = snap_name(desktop_id) {
-        for dir_name in &config_dirs {
-            paths.push(
-                home.join("snap")
-                    .join(snap)
-                    .join("common")
-                    .join(dir_name)
-                    .join("Local State"),
-            );
-        }
-    }
-
-    paths
+    Vec::new()
 }
 
 fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
@@ -301,17 +288,11 @@ fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
 
     match detect_family(&de.id) {
         BrowserFamily::Chromium => {
-            let mut found_profiles = false;
-            for local_state in chromium_local_state_paths(&de.id, &config_home, &home) {
-                let profiles = detect_chromium_profiles(&local_state);
-                if !profiles.is_empty() {
-                    found_profiles = true;
-                    entries.extend(chromium_entries(de, profiles));
-                    break;
-                }
-            }
-            if !found_profiles {
+            let found = chromium_profile_entries(de, &config_home, &home);
+            if found.is_empty() {
                 entries.push(single_entry(de));
+            } else {
+                entries.extend(found);
             }
         }
         BrowserFamily::Firefox => {
@@ -667,14 +648,6 @@ mod tests {
     }
 
     #[test]
-    fn flatpak_id_extracts_correctly() {
-        assert_eq!(flatpak_id("com.google.Chrome.desktop"), Some("com.google.Chrome"));
-        assert_eq!(flatpak_id("org.mozilla.firefox.desktop"), Some("org.mozilla.firefox"));
-        assert_eq!(flatpak_id("firefox.desktop"), None);
-        assert_eq!(flatpak_id("google-chrome.desktop"), None);
-    }
-
-    #[test]
     fn snap_name_known_browsers() {
         assert_eq!(snap_name("firefox.desktop"), Some("firefox"));
         assert_eq!(snap_name("chromium-browser.desktop"), Some("chromium"));
@@ -682,55 +655,160 @@ mod tests {
     }
 
     #[test]
-    fn chromium_local_state_paths_standard_and_flatpak() {
+    fn chromium_local_state_paths_native_and_flatpak_are_separate() {
         let home = PathBuf::from("/home/test");
         let config_home = home.join(".config");
-        let paths = chromium_local_state_paths(
+        let native = chromium_local_state_paths(
             "com.google.Chrome.desktop",
+            "/usr/bin/google-chrome-stable %U",
             &config_home,
             &home,
         );
-        // Standard paths
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.config/google-chrome/Local State")
-        ));
-        // Flatpak paths
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.var/app/com.google.Chrome/config/google-chrome/Local State")
-        ));
+        assert_eq!(
+            native,
+            [
+                PathBuf::from("/home/test/.config/google-chrome/Local State"),
+                PathBuf::from("/home/test/.config/google-chrome-stable/Local State"),
+            ]
+        );
+        let flatpak = chromium_local_state_paths(
+            "com.google.Chrome.desktop",
+            "/usr/bin/flatpak run --command=chrome com.google.Chrome @@u %U @@",
+            &config_home,
+            &home,
+        );
+        assert_eq!(
+            flatpak,
+            [
+                PathBuf::from("/home/test/.var/app/com.google.Chrome/config/google-chrome/Local State"),
+                PathBuf::from("/home/test/.var/app/com.google.Chrome/config/google-chrome-stable/Local State"),
+            ]
+        );
     }
 
     #[test]
-    fn chromium_local_state_paths_snap() {
+    fn chromium_local_state_paths_snap_has_its_own() {
         let home = PathBuf::from("/home/test");
         let config_home = home.join(".config");
         let paths = chromium_local_state_paths(
             "chromium-browser.desktop",
+            "env BAMF=x /snap/bin/chromium %U",
             &config_home,
             &home,
         );
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.config/chromium/Local State")
-        ));
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/snap/chromium/common/chromium/Local State")
-        ));
+        assert_eq!(
+            paths,
+            [PathBuf::from("/home/test/snap/chromium/common/chromium/Local State")]
+        );
     }
 
     #[test]
-    fn flatpak_brave_paths() {
+    fn flatpak_brave_paths_are_its_own() {
         let home = PathBuf::from("/home/test");
         let config_home = home.join(".config");
         let paths = chromium_local_state_paths(
             "com.brave.Browser.desktop",
+            "/usr/bin/flatpak run --command=brave com.brave.Browser @@u %U @@",
             &config_home,
             &home,
         );
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.config/BraveSoftware/Brave-Browser/Local State")
-        ));
-        assert!(paths.contains(
-            &PathBuf::from("/home/test/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Local State")
-        ));
+        assert_eq!(
+            paths,
+            [PathBuf::from(
+                "/home/test/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Local State"
+            )]
+        );
+    }
+
+    // -- which install's profiles a Chromium-family browser lists --
+
+    fn local_state(home: &std::path::Path, folder: &str, profile: &str) {
+        let dir = home.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Local State"),
+            format!(r#"{{"profile":{{"info_cache":{{"Default":{{"name":"{profile}"}}}}}}}}"#),
+        )
+        .unwrap();
+    }
+
+    fn chromium_entry(id: &str, exec: &str) -> desktop::DesktopEntry {
+        desktop::DesktopEntry {
+            id: id.to_string(),
+            name: "Chromium".to_string(),
+            exec: exec.to_string(),
+            icon: String::new(),
+            mime_types: vec!["x-scheme-handler/http".to_string()],
+            no_display: false,
+        }
+    }
+
+    fn profile_names(de: &desktop::DesktopEntry, home: &std::path::Path) -> Vec<String> {
+        chromium_profile_entries(de, &home.join(".config"), home)
+            .into_iter()
+            .map(|e| e.display_name)
+            .collect()
+    }
+
+    #[test]
+    fn each_install_of_a_chromium_browser_lists_its_own_profiles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        local_state(home, ".config/chromium", "native");
+        local_state(home, ".var/app/org.chromium.Chromium/config/chromium", "flatpak");
+        local_state(home, "snap/chromium/common/chromium", "snap");
+
+        let native = chromium_entry("chromium-browser.desktop", "/usr/bin/chromium-browser %U");
+        let flatpak = chromium_entry(
+            "org.chromium.Chromium.desktop",
+            "/usr/bin/flatpak run --branch=stable --command=chromium org.chromium.Chromium @@u %U @@",
+        );
+        let snap = chromium_entry("chromium_chromium.desktop", "env FOO=1 /snap/bin/chromium %U");
+
+        assert_eq!(profile_names(&native, home), ["Chromium - native"]);
+        assert_eq!(profile_names(&flatpak, home), ["Chromium - flatpak"]);
+        assert_eq!(profile_names(&snap, home), ["Chromium - snap"]);
+    }
+
+    #[test]
+    fn a_flatpak_command_given_as_two_words_still_finds_the_app() {
+        let dir = tempfile::TempDir::new().unwrap();
+        local_state(dir.path(), ".var/app/org.chromium.Chromium/config/chromium", "flatpak");
+        let flatpak = chromium_entry(
+            "org.chromium.Chromium.desktop",
+            "/usr/bin/flatpak run --command chromium org.chromium.Chromium @@u %U @@",
+        );
+
+        assert_eq!(profile_names(&flatpak, dir.path()), ["Chromium - flatpak"]);
+    }
+
+    #[test]
+    fn a_flatpak_chromium_with_no_profiles_of_its_own_lists_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        local_state(dir.path(), ".config/chromium", "native");
+        let flatpak = chromium_entry(
+            "org.chromium.Chromium.desktop",
+            "/usr/bin/flatpak run org.chromium.Chromium",
+        );
+
+        assert!(profile_names(&flatpak, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn brave_vivaldi_and_native_chromium_list_their_native_profiles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        local_state(home, ".config/BraveSoftware/Brave-Browser", "brave");
+        local_state(home, ".config/vivaldi", "vivaldi");
+        local_state(home, ".config/chromium", "chromium");
+
+        for (id, exec, name) in [
+            ("brave-browser.desktop", "/usr/bin/brave-browser-stable %U", "brave"),
+            ("vivaldi-stable.desktop", "/usr/bin/vivaldi-stable %U", "vivaldi"),
+            ("ungoogled-chromium.desktop", "/usr/bin/ungoogled-chromium %U", "chromium"),
+        ] {
+            let de = chromium_entry(id, exec);
+            assert_eq!(profile_names(&de, home), [format!("Chromium - {name}")], "{id}");
+        }
     }
 }

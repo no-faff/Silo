@@ -66,9 +66,14 @@ pub fn install_of(desktop_id: &str, exec: &str) -> Install {
         .iter()
         .position(|t| Path::new(t).file_name().is_some_and(|n| n == "flatpak"));
     if let Some(at) = flatpak {
-        let mut rest = tokens[at + 1..].iter().skip_while(|t| *t != "run").skip(1);
-        if let Some(app) = rest.find(|t| !t.starts_with('-')) {
-            return Install::Flatpak(app.clone());
+        let rest: Vec<&String> = tokens[at + 1..].iter().skip_while(|t| *t != "run").skip(1).collect();
+        // an app ID has dots, which tells it from the value of `--command <name>`
+        let app = rest
+            .iter()
+            .find(|t| !t.starts_with('-') && t.matches('.').count() >= 2)
+            .or_else(|| rest.iter().find(|t| !t.starts_with('-')));
+        if let Some(app) = app {
+            return Install::Flatpak((*app).clone());
         }
     }
 
