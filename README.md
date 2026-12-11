@@ -1,5 +1,5 @@
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.92+-orange.svg)](https://www.rust-lang.org/)
 [![GTK4](https://img.shields.io/badge/GTK4-libadwaita-blue.svg)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
 
 # Silo
@@ -130,8 +130,8 @@ Download the [latest release](../../releases/latest), extract and run
 the install script:
 
 ```bash
-tar xzf silo-1.2.2-linux-x86_64.tar.gz
-cd silo-1.2.2
+tar xzf silo-1.3.0-linux-x86_64.tar.gz
+cd silo-1.3.0
 ./install.sh
 ```
 
@@ -204,7 +204,7 @@ clicked the link.
 
 ## Building from source
 
-Requires Rust 1.85+ and GTK4/libadwaita development packages:
+Requires Rust 1.92+ and GTK4/libadwaita development packages:
 
 ```bash
 # Fedora
@@ -221,7 +221,7 @@ cargo build --release
 strip target/release/silo
 ```
 
-The binary is at `target/release/silo` (about 1.1 MB stripped).
+The binary is at `target/release/silo` (about 3.6 MB stripped).
 
 Run the tests:
 

@@ -1,5 +1,132 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+
+- Mullvad Browser's profiles are listed, from where Mullvad Browser
+  keeps them, and its Flatpak is recognised.
+- The Rules page has a filter box under "Domain rules". It lists only
+  the rules whose domain or browser holds the text, whatever the case.
+  The cursor is in it when the page opens, Esc empties it and Esc in
+  the empty box closes Settings. The move arrows are hidden while it
+  holds text. Deleting, moving, adding or editing a rule keeps the
+  filter, and a rule saved while the filter would hide it clears the
+  filter.
+- Silo says when it cannot read or save its settings file. Settings
+  opens with a message giving the file's path and the line and column
+  of the mistake, and the same message comes up when a change is
+  refused. A change that cannot be saved for any other reason (a
+  read-only folder, a full disk, no permission) shows "Silo couldn't
+  save your settings" with the file's path and the error. In the
+  picker, "Always" shows the message and then opens the link. A switch
+  or choice whose change was not saved goes back to the saved setting,
+  and a custom browser whose deletion was not saved stays in the list.
+  Importing a settings file replaces one that cannot be read, and an
+  import that cannot be saved says so.
+
+### Fixed
+
+- Firefox profiles made in Firefox's profile manager are listed in the
+  picker under their own names, and each opens in its own profile, also
+  while Firefox is already running in another. Firefox is found in
+  `~/.config/mozilla/firefox` as well as `~/.mozilla/firefox`, and a
+  Flatpak browser is given the profile's folder as it sees it. On newer
+  setups Firefox had shown as a single entry without its profiles.
+  Thanks to @flurdy for reporting it. See #18.
+- LibreWolf, Floorp and Zen are found in their newer folders under
+  `~/.config`, and Zen's Flatpak is recognised. A LibreWolf Flatpak
+  installed new keeps its profiles in `config/librewolf/librewolf`.
+- Snap versions of Firefox and Chromium are found where the snaps keep
+  their files.
+- Profiles are listed in the same order every time. The order had
+  varied from one run to the next.
+- A `#` or `;` in a profile's name or folder is kept. It had cut the
+  name short.
+- A rule on a hidden browser or on a browser added by hand shows that
+  browser's name in Settings. It had shown "(not found)" or a file
+  name. Editing such a rule keeps its browser, where saving had turned
+  it into "Always show picker".
+- A rule or the fallback that points at a hidden browser opens it.
+  Hiding a browser takes it out of the picker only; the picker had been
+  shown instead. The "When no rule matches" row names a hidden
+  fallback.
+- A link matching an "Always show picker" rule shows the picker also
+  when a fallback browser is set, and with rules suspended every link
+  shows the picker. Both had opened the link in the fallback browser.
+- Editing a rule keeps its place in the list. It had moved to the
+  bottom, which changed which rule matched first.
+- The Browsers page shows a renamed browser or profile under its new
+  name, as the picker and the rules list do.
+- Settings opens as one window. Running Silo again, clicking the
+  Settings button in the picker, saving a rule, adding a browser,
+  importing, the move arrows, the refresh button and "Set as default
+  browser" had each been able to leave a second Settings window open.
+- The move arrows, delete and edit on the Rules page act on the rule
+  clicked, also when two rules share a pattern. After a rule had been
+  deleted, the arrows could move a different one or make Silo quit.
+- The picker stays open on Hyprland and Sway until a browser is chosen
+  or it is closed with Esc or the close button. By default both give
+  focus to the window under the mouse, and the picker had closed as soon as the
+  pointer left it. Elsewhere, switching to another window still closes
+  it. Thanks to @ab1nn for reporting it. See #21.
+- Names and addresses holding an `&` are shown as written: a custom
+  browser named "Tom & Jerry", a browser or file name with an `&`, a
+  rule's pattern and the real destination of a wrapped link on the Open
+  page. They had
+  shown blank or kept the previous text.
+- A rule made with "Always" in the picker, or with Add rule in
+  Settings, goes ahead of the first earlier rule that matches the same
+  links, and stays behind an earlier rule that is more specific. It had
+  been added at the end, so an earlier rule such as "*.example.com" set
+  to show the picker was found first and the new rule never applied.
+  Clicking "Always" again for a site that already has such a rule moves
+  the rule ahead in the same way.
+- Settings saved for a Firefox profile follow it when its folder moves,
+  for example from `~/.mozilla/firefox` to `~/.config/mozilla/firefox`,
+  to the one profile of that browser with the same folder name. They
+  had stopped matching.
+- A rule or the fallback on a profile from Firefox's profile manager
+  opens it while its folder is there, also when Firefox's list of
+  profile groups cannot be read in full, and Settings does not list the
+  rule as stale. It had opened the fallback browser or shown the picker.
+- A Flatpak or Snap copy of Chromium, Chrome, Brave or another
+  Chromium-based browser lists the profiles in its own folder. It had
+  listed the profiles of the copy installed the usual way. A Flatpak
+  command that names the program as a separate word, such as
+  `--command chromium`, finds its app.
+- Setting Silo as the default browser records the browser it replaces
+  first, and changes the default only once that record is saved. If it
+  cannot be saved, Silo says so and the default stays as it was. The
+  default had changed first, so a record that could not be saved was
+  lost and uninstalling Silo could not put the old browser back.
+- While Silo was being set as the default browser, Settings kept a
+  processor core busy until it had finished. It checks every 50
+  milliseconds.
+- A settings file with a mistake in it is left as it is. Silo had read
+  it as the default settings, and the next change, in Settings or by
+  choosing a browser in the picker, saved the defaults over it and lost
+  every rule. An empty settings file is written over like a missing one.
+
+### Changed
+
+- Enter in any field of the Add rule and Add custom browser dialogs
+  presses Add, and the Add button is greyed out until the pattern, or
+  the name and the command, have text.
+- The cursor is in the Pattern field when the Add rule dialog opens.
+- On the first run, rules, the fallback, the browser order and hidden
+  or renamed browsers saved by an earlier version move to the new
+  profile entries. A rule on the single Firefox entry goes to the
+  install's default profile, and in a profile group to the group's
+  original profile. If the list of profiles cannot be read, the
+  settings stay as they are and keep working.
+- Settings saved for a Chromium browser while it was listed once,
+  without profiles, apply to its Default profile once its profiles are
+  found.
+- Building Silo needs Rust 1.92, and Silo includes the SQLite library
+  to read Firefox's profile groups.
+- Dependencies: serde_json 1.0.154 and url 2.5.9.
+
 ## 1.2.2
 
 ### Fixed

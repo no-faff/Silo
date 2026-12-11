@@ -3,5 +3,7 @@ pub mod config;
 pub mod rule;
 pub mod desktop;
 pub mod browser;
+pub mod firefox;
+pub mod migrate;
 pub mod launcher;
 pub mod register;

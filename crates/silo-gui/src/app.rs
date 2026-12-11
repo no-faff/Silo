@@ -1,5 +1,7 @@
 use adw::prelude::*;
 use gtk::gio;
+use silo_core::browser::BrowserEntry;
+use silo_core::config::Config;
 
 pub const APP_ID: &str = "com.nofaff.Silo";
 
@@ -71,14 +73,32 @@ fn on_command_line(
     gtk::glib::ExitCode::SUCCESS
 }
 
+/// The config and every browser found, with settings saved by an earlier
+/// version brought up to date.
+fn load_config_and_detect() -> (Config, Vec<BrowserEntry>) {
+    silo_core::migrate::load_and_detect(
+        &silo_core::config::config_path(),
+        silo_core::browser::discover,
+    )
+}
+
+/// The same, with the browsers as the picker lists them.
+pub fn load_config_and_browsers() -> (Config, Vec<BrowserEntry>) {
+    let (config, detected) = load_config_and_detect();
+    let browsers = silo_core::browser::with_config(detected, &config);
+    (config, browsers)
+}
+
 fn show_settings_or_first_run(app: &adw::Application, then_url: Option<String>) {
     if !silo_core::config::exists() {
         crate::first_run::show(app, then_url);
         return;
     }
 
-    let config = silo_core::config::load();
-    let browsers = silo_core::browser::discover_with_config(&config);
+    if crate::settings::present_open(app).is_some() {
+        return;
+    }
+    let (config, browsers) = load_config_and_browsers();
     crate::settings::show(app, &config, &browsers);
 }
 
@@ -95,7 +115,6 @@ fn handle_url(app: &adw::Application, url: &str) {
         return;
     }
 
-    let config = silo_core::config::load();
     let processed = silo_core::url::process_url(url);
 
     let is_file_url = url.starts_with("file://");
@@ -105,22 +124,10 @@ fn handle_url(app: &adw::Application, url: &str) {
         return;
     }
 
-    let browsers = silo_core::browser::discover_with_config(&config);
-
-    if browsers.is_empty() {
-        show_error_dialog(app, "No browsers found", "Install a browser and try again.");
-        return;
-    }
+    let (config, detected) = load_config_and_detect();
 
     // Use the unwrapped URL for launching
     let launch_url = &processed.final_url;
-
-    if browsers.len() == 1 {
-        if let Err(e) = silo_core::launcher::launch(&browsers[0], launch_url) {
-            eprintln!("silo: {e}");
-        }
-        return;
-    }
 
     // For file URLs, derive heading, hint and rule pattern from the file path
     let (heading, hint, rule_pattern, rule_domain) = if is_file_url {
@@ -139,40 +146,29 @@ fn handle_url(app: &adw::Application, url: &str) {
         (Some(domain.clone()), None, None, domain)
     };
 
-    // Check rules (unless suspended)
-    if !config.rules_suspended
-        && let Some(rule) = silo_core::rule::find_matching_rule(&config.rules, &rule_domain, &processed.path) {
-            match &rule.browser {
-                Some(browser) => {
-                    // Normal rule: launch matching browser
-                    if let Some(entry) = browsers.iter().find(|b| {
-                        b.desktop_file == browser.desktop_file
-                            && b.profile_args.as_deref() == browser.args.as_deref()
-                    }) {
-                        if let Err(e) = silo_core::launcher::launch(entry, launch_url) {
-                            eprintln!("silo: {e}");
-                        }
-                        return;
-                    }
-                    // Browser not found (stale rule), fall through to picker
-                }
-                None => {
-                    // Exception rule: always show picker (fall through)
-                }
-            }
+    // A rule or the fallback opens its browser even if the picker hides it
+    if let Some(entry) =
+        silo_core::rule::destination(&config, &detected, &rule_domain, &processed.path)
+    {
+        if let Err(e) = silo_core::launcher::launch(&entry, launch_url) {
+            eprintln!("silo: {e}");
         }
+        return;
+    }
 
-    if !config.always_ask
-        && let Some(ref fallback) = config.fallback_browser
-            && let Some(entry) = browsers.iter().find(|b| {
-                b.desktop_file == fallback.desktop_file
-                    && b.profile_args.as_deref() == fallback.args.as_deref()
-            }) {
-                if let Err(e) = silo_core::launcher::launch(entry, launch_url) {
-                    eprintln!("silo: {e}");
-                }
-                return;
-            }
+    let browsers = silo_core::browser::with_config(detected, &config);
+
+    if browsers.is_empty() {
+        show_error_dialog(app, "No browsers found", "Install a browser and try again.");
+        return;
+    }
+
+    if browsers.len() == 1 {
+        if let Err(e) = silo_core::launcher::launch(&browsers[0], launch_url) {
+            eprintln!("silo: {e}");
+        }
+        return;
+    }
 
     crate::picker::show(app, launch_url, heading.as_deref(), hint.as_deref(), &browsers, &config, processed.was_redirected, processed.office_doc, rule_pattern.as_deref());
 }
@@ -196,4 +192,91 @@ pub fn show_error_dialog(app: &adw::Application, heading: &str, body: &str) {
         window_ref.close();
     });
     dialog.present(Some(&window));
+}
+
+/// Saves the config, and says whether it was saved. If it was not, says so in
+/// the window that is open, once, however many changes are refused while the
+/// message is up.
+pub fn save_config(config: &Config) -> bool {
+    let Err(e) = silo_core::config::save(config) else {
+        return true;
+    };
+    eprintln!("silo: failed to save config: {e}");
+    thread_local!(static SHOWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    let parent = gio::Application::default()
+        .and_downcast::<adw::Application>()
+        .and_then(|app| app.active_window());
+    // a message with no window to sit on is never shown, so would never be closed
+    if let Some(parent) = parent
+        && !SHOWING.get()
+    {
+        SHOWING.set(true);
+        show_save_error(Some(&parent), &e, || SHOWING.set(false));
+    }
+    false
+}
+
+/// Tells the user why the config was not saved: because the settings file has
+/// a mistake in it, or for another reason, such as a folder that cannot be
+/// written to. `on_close` runs when the message is dismissed.
+pub fn show_save_error(
+    parent: Option<&gtk::Window>,
+    error: &std::io::Error,
+    on_close: impl Fn() + 'static,
+) {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        show_config_problem(
+            parent,
+            error.to_string().trim_start_matches("invalid config: "),
+            on_close,
+        );
+    } else {
+        show_message(
+            parent,
+            "Silo couldn't save your settings",
+            "Your change hasn't been saved.",
+            &format!("{}\n{error}", silo_core::config::config_path().display()),
+            on_close,
+        );
+    }
+}
+
+/// Tells the user their settings file cannot be read, and where.
+/// `on_close` runs when the dialog is dismissed.
+pub fn show_config_problem(
+    parent: Option<&gtk::Window>,
+    why: &str,
+    on_close: impl Fn() + 'static,
+) {
+    show_message(
+        parent,
+        "Silo can't read your settings",
+        "Your settings file has a mistake in it, so Silo is showing the default settings and won't save any changes over it. Fix the mistake and open Settings again, or use Import config on the Rules tab.",
+        &format!("{}\n{why}", silo_core::config::config_path().display()),
+        on_close,
+    );
+}
+
+/// A message with some selectable detail under it and one Close button.
+fn show_message(
+    parent: Option<&gtk::Window>,
+    heading: &str,
+    body: &str,
+    detail: &str,
+    on_close: impl Fn() + 'static,
+) {
+    let dialog = adw::AlertDialog::builder().heading(heading).body(body).build();
+    let place = gtk::Label::builder()
+        .label(detail)
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .justify(gtk::Justification::Center)
+        .css_classes(["dim-label"])
+        .build();
+    place.set_focusable(false);
+    dialog.set_extra_child(Some(&place));
+    dialog.add_responses(&[("close", "Close")]);
+    dialog.connect_response(None, move |_, _| on_close());
+    dialog.present(parent);
 }

@@ -1,8 +1,20 @@
 use adw::prelude::*;
 use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config, Rule};
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::rc::Rc;
 
 static CSS_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Hyprland and Sway give focus to whatever window is under the mouse, so
+/// losing focus there does not mean the picker was left behind. Each sets its
+/// own variable in the session it runs.
+fn focus_follows_mouse(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"]
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
 
 fn load_picker_css() {
     CSS_INIT.call_once(|| {
@@ -73,6 +85,9 @@ pub fn show(
 
     let app_for_settings = app.clone();
     settings_btn.connect_clicked(move |_| {
+        if crate::settings::present_open(&app_for_settings).is_some() {
+            return;
+        }
         let config = config::load();
         let browsers = silo_core::browser::discover_with_config(&config);
         crate::settings::show(&app_for_settings, &config, &browsers);
@@ -154,6 +169,7 @@ pub fn show(
         };
 
         let row = adw::ActionRow::builder()
+            .use_markup(false)
             .title(&entry.display_name)
             .activatable(true)
             .build();
@@ -237,12 +253,7 @@ pub fn show(
             save_window_size(&window_ref);
 
             if let Err(e) = silo_core::launcher::launch(entry, &url_clone) {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Failed to open browser")
-                    .body(&e)
-                    .build();
-                dialog.add_responses(&[("close", "Dismiss")]);
-                dialog.present(Some(&window_ref));
+                show_launch_error(&window_ref, &e);
                 return;
             }
 
@@ -261,12 +272,7 @@ pub fn show(
             save_window_size(&win_for_btn);
 
             if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Failed to open browser")
-                    .body(&e)
-                    .build();
-                dialog.add_responses(&[("close", "Dismiss")]);
-                dialog.present(Some(&win_for_btn));
+                show_launch_error(&win_for_btn, &e);
                 return;
             }
             win_for_btn.close();
@@ -275,23 +281,60 @@ pub fn show(
 
     // -- wire up "Always" buttons --
 
+    // The browser and link chosen with "Always" while Silo could not save the
+    // rule. They wait for the message to be closed, and open once, whichever
+    // way the picker goes: a second link destroys it without a response.
+    // Destroying a window does not emit its destroy signal while anything
+    // still holds the window, but it always unrealizes it.
+    let waiting: Rc<RefCell<Option<(BrowserEntry, String)>>> = Rc::new(RefCell::new(None));
+    {
+        let waiting = waiting.clone();
+        window.connect_unrealize(move |_| {
+            let Some((entry, url)) = waiting.borrow_mut().take() else {
+                return;
+            };
+            if let Err(e) = silo_core::launcher::launch(&entry, &url)
+                && let Some(app) = gtk::gio::Application::default()
+                    .and_then(|a| a.downcast::<adw::Application>().ok())
+            {
+                crate::app::show_error_dialog(&app, "Failed to open browser", &e);
+            }
+        });
+    }
+
     for (i, btn) in always_buttons.into_iter().enumerate() {
         let entry = browsers[i].clone();
         let url_for_btn = url.clone();
         let pattern_for_btn = rule_pattern_str.clone();
         let win_for_btn = window.clone();
+        let waiting = waiting.clone();
 
         btn.connect_clicked(move |_| {
-            if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                let dialog = adw::AlertDialog::builder()
-                    .heading("Failed to open browser")
-                    .body(&e)
-                    .build();
-                dialog.add_responses(&[("close", "Dismiss")]);
-                dialog.present(Some(&win_for_btn));
+            // a message about the last choice is still on screen
+            if waiting.borrow().is_some() {
                 return;
             }
-            save_rule(&pattern_for_btn, &entry, &win_for_btn);
+            // Save the rule first and say if it could not be: the browser
+            // opening takes the picker's focus, and the picker closes with it.
+            if let Err(e) = save_rule(&pattern_for_btn, &entry, &win_for_btn) {
+                *waiting.borrow_mut() = Some((entry.clone(), url_for_btn.clone()));
+                let waiting = waiting.clone();
+                let win = win_for_btn.clone();
+                crate::app::show_save_error(Some(win_for_btn.upcast_ref()), &e, move || {
+                    let Some((entry, url)) = waiting.borrow_mut().take() else {
+                        return;
+                    };
+                    match silo_core::launcher::launch(&entry, &url) {
+                        Ok(()) => win.close(),
+                        Err(e) => show_launch_error(&win, &e),
+                    }
+                });
+                return;
+            }
+            if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
+                show_launch_error(&win_for_btn, &e);
+                return;
+            }
             win_for_btn.close();
         });
     }
@@ -328,12 +371,7 @@ pub fn show(
                 save_window_size(&window_for_keys);
 
                 if let Err(e) = silo_core::launcher::launch(entry, &url_for_keys) {
-                    let dialog = adw::AlertDialog::builder()
-                        .heading("Failed to open browser")
-                        .body(&e)
-                        .build();
-                    dialog.add_responses(&[("close", "Dismiss")]);
-                    dialog.present(Some(&window_for_keys));
+                    show_launch_error(&window_for_keys, &e);
                     return gtk::glib::Propagation::Stop;
                 }
 
@@ -354,10 +392,12 @@ pub fn show(
     // FOCUSED state rather than the window's is-active property: dragging
     // a resize edge clears is-active for the length of the drag while the
     // toplevel keeps FOCUSED, so is-active would close the picker the
-    // moment its edge is grabbed.
-    if let Some(toplevel) = window
-        .surface()
-        .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
+    // moment its edge is grabbed. Not done where focus follows the mouse: the
+    // picker would close as soon as the pointer left it.
+    if !focus_follows_mouse(|name| std::env::var_os(name))
+        && let Some(toplevel) = window
+            .surface()
+            .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
     {
         let window_for_focus = window.clone();
         let had_focus = std::cell::Cell::new(false);
@@ -376,6 +416,16 @@ pub fn show(
     window
 }
 
+/// Says the browser did not start, over the picker, which stays open.
+fn show_launch_error(window: &adw::ApplicationWindow, error: &str) {
+    let dialog = adw::AlertDialog::builder()
+        .heading("Failed to open browser")
+        .body(error)
+        .build();
+    dialog.add_responses(&[("close", "Dismiss")]);
+    dialog.present(Some(window));
+}
+
 fn save_window_size(window: &adw::ApplicationWindow) {
     let mut config = config::load();
     let (w, h) = window.default_size();
@@ -392,7 +442,7 @@ fn save_rule(
     pattern: &str,
     entry: &BrowserEntry,
     window: &adw::ApplicationWindow,
-) {
+) -> std::io::Result<()> {
     let mut config = config::load();
 
     let (w, h) = window.default_size();
@@ -408,10 +458,41 @@ fn save_rule(
             args: entry.profile_args.clone(),
         }),
     };
-    config.rules.retain(|r| r.pattern != pattern);
-    config.rules.push(new_rule);
+    silo_core::rule::put_rule(&mut config.rules, None, new_rule);
 
-    if let Err(e) = config::save(&config) {
+    let saved = config::save(&config);
+    if let Err(e) = &saved {
         eprintln!("silo: failed to save config: {e}");
+    }
+    saved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn hyprland_and_sway_move_focus_with_the_mouse() {
+        let hyprland = [("HYPRLAND_INSTANCE_SIGNATURE", "abc_1")];
+        assert!(focus_follows_mouse(env(&hyprland)));
+        let sway = [("SWAYSOCK", "/run/user/1000/sway-ipc.sock")];
+        assert!(focus_follows_mouse(env(&sway)));
+    }
+
+    #[test]
+    fn other_desktops_do_not() {
+        let gnome = [("XDG_CURRENT_DESKTOP", "GNOME")];
+        assert!(!focus_follows_mouse(env(&gnome)));
+        let empty = [("HYPRLAND_INSTANCE_SIGNATURE", ""), ("SWAYSOCK", "")];
+        assert!(!focus_follows_mouse(env(&empty)));
     }
 }

@@ -131,17 +131,25 @@ pub fn install_desktop_file() -> Result<(), String> {
     Ok(())
 }
 
-/// Installs the .desktop file then registers Silo as default browser.
-/// Returns the previous default browser's .desktop ID, if any.
-pub fn set_default_browser() -> Result<Option<String>, String> {
-    install_desktop_file()?;
+/// The default browser that setting Silo as the default would replace: its
+/// .desktop ID, or None when the default is Silo already or none is set.
+pub fn previous_default_browser() -> Option<String> {
+    replaced_by_silo(get_default_browser())
+}
 
-    let current = get_default_browser();
-    let previous = if current.is_empty() || current == DESKTOP_FILENAME {
+fn replaced_by_silo(current: String) -> Option<String> {
+    if current.is_empty() || current == DESKTOP_FILENAME {
         None
     } else {
         Some(current)
-    };
+    }
+}
+
+/// Installs the .desktop file then registers Silo as default browser. The
+/// browser it replaces is read first, with `previous_default_browser`, so that
+/// it can be saved before this changes it.
+pub fn set_default_browser() -> Result<(), String> {
+    install_desktop_file()?;
 
     let status = Command::new("xdg-settings")
         .args(["set", "default-web-browser", DESKTOP_FILENAME])
@@ -152,7 +160,7 @@ pub fn set_default_browser() -> Result<Option<String>, String> {
         return Err("xdg-settings set failed".to_string());
     }
 
-    Ok(previous)
+    Ok(())
 }
 
 /// Strips references to `desktop_filename` from mimeapps.list content,
@@ -259,6 +267,13 @@ pub fn uninstall() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_another_browsers_default_is_one_to_restore() {
+        assert_eq!(replaced_by_silo("firefox.desktop".into()), Some("firefox.desktop".into()));
+        assert_eq!(replaced_by_silo(DESKTOP_FILENAME.into()), None);
+        assert_eq!(replaced_by_silo(String::new()), None);
+    }
 
     #[test]
     fn strip_removes_silo_only_entry() {

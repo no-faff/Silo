@@ -6,12 +6,7 @@ pub fn show(app: &adw::Application, url: Option<String>) {
     let browsers = silo_core::browser::discover();
 
     // Record the current default browser before we replace it
-    let current = silo_core::register::get_default_browser();
-    let previous = if current.is_empty() || current == "com.nofaff.Silo.desktop" {
-        None
-    } else {
-        Some(current)
-    };
+    let previous = silo_core::register::previous_default_browser();
 
     // Save a default config with the previous browser recorded.
     let default_config = config::Config {
