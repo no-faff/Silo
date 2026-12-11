@@ -140,6 +140,18 @@ pub fn put_rule(rules: &mut Vec<Rule>, replacing: Option<&str>, new: Rule) {
     rules.insert(before.min(rules.len()), new);
 }
 
+/// Moves the rule for `pattern` one place up or down, if there is one to swap
+/// it with.
+pub fn move_rule(rules: &mut [Rule], pattern: &str, up: bool) {
+    let Some(at) = rules.iter().position(|r| r.pattern == pattern) else {
+        return;
+    };
+    let to = if up { at.checked_sub(1) } else { Some(at + 1) };
+    if let Some(to) = to.filter(|&to| to < rules.len()) {
+        rules.swap(at, to);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +496,29 @@ mod tests {
 
         assert_eq!(patterns(&rules), ["a.com", "b.com", "c.com"]);
         assert!(rules[0].browser.is_none());
+    }
+
+    // -- moving a rule --
+
+    #[test]
+    fn a_rule_is_moved_by_its_pattern() {
+        let mut rules = vec![rule("b.com"), rule("c.com")];
+
+        move_rule(&mut rules, "b.com", false);
+        assert_eq!(patterns(&rules), ["c.com", "b.com"]);
+
+        move_rule(&mut rules, "b.com", true);
+        assert_eq!(patterns(&rules), ["b.com", "c.com"]);
+    }
+
+    #[test]
+    fn moving_past_either_end_or_a_rule_that_is_gone_does_nothing() {
+        let mut rules = vec![rule("b.com"), rule("c.com")];
+
+        move_rule(&mut rules, "b.com", true);
+        move_rule(&mut rules, "c.com", false);
+        move_rule(&mut rules, "a.com", false);
+
+        assert_eq!(patterns(&rules), ["b.com", "c.com"]);
     }
 }

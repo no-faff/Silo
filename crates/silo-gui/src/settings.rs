@@ -118,12 +118,12 @@ fn build_rules_group(
             .build();
 
         if idx > 0 {
-            let move_idx = idx;
+            let moved = rule.pattern.clone();
             let app_ref = window.application().and_downcast::<adw::Application>().unwrap();
             let win_ref = window.clone();
             up_btn.connect_clicked(move |_| {
                 let mut config = config::load();
-                config.rules.swap(move_idx, move_idx - 1);
+                silo_core::rule::move_rule(&mut config.rules, &moved, true);
                 if let Err(e) = config::save(&config) {
                     eprintln!("silo: failed to save config: {e}");
                 }
@@ -144,12 +144,12 @@ fn build_rules_group(
             .build();
 
         if idx < rule_count - 1 {
-            let move_idx = idx;
+            let moved = rule.pattern.clone();
             let app_ref = window.application().and_downcast::<adw::Application>().unwrap();
             let win_ref = window.clone();
             down_btn.connect_clicked(move |_| {
                 let mut config = config::load();
-                config.rules.swap(move_idx, move_idx + 1);
+                silo_core::rule::move_rule(&mut config.rules, &moved, false);
                 if let Err(e) = config::save(&config) {
                     eprintln!("silo: failed to save config: {e}");
                 }
@@ -990,12 +990,12 @@ pub fn show_on_page(
                                     eprintln!("silo: import save failed: {e}");
                                 }
                                 if let Some(app) = win.application().and_downcast::<adw::Application>() {
-                                    win.destroy();
+                                    win.close();
                                     // an imported file may be from an earlier version
                                     let (config, browsers) = crate::app::load_config_and_browsers();
                                     show_on_page(&app, &config, &browsers, Some("rules"));
                                 } else {
-                                    win.destroy();
+                                    win.close();
                                 }
                             });
                             confirm.present(Some(&win_ref));
@@ -1373,7 +1373,7 @@ pub fn show_on_page(
         let win_ref = win.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "close" {
-                win_ref.destroy();
+                win_ref.close();
             } else {
                 win_ref.set_visible_page_name("welcome");
             }
