@@ -221,7 +221,7 @@ cargo build --release
 strip target/release/silo
 ```
 
-The binary is at `target/release/silo` (about 1.1 MB stripped).
+The binary is at `target/release/silo` (about 3.6 MB stripped).
 
 Run the tests:
 
