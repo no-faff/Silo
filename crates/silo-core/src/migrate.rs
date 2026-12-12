@@ -58,7 +58,7 @@ fn profile_folder(args: &str) -> Option<std::path::PathBuf> {
 /// profile on a drive that is not mounted, or in a folder that cannot be read,
 /// is not gone, and a profile deleted from a folder that is still there has
 /// not moved.
-fn is_gone(folder: &Path) -> bool {
+pub(crate) fn is_gone(folder: &Path) -> bool {
     let missing = |p: &Path| matches!(std::fs::exists(p), Ok(false));
     missing(folder) && folder.parent().is_none_or(missing)
 }
@@ -194,7 +194,9 @@ fn add_override(overrides: &mut Vec<BrowserOverride>, new: BrowserOverride) {
 }
 
 /// Loads the config at `path` and finds the browsers, bringing old settings up
-/// to date on the way. One detection serves both, as it happens on every link.
+/// to date on the way: they follow a profile to the way it is now written, and
+/// a custom browser that opens what a listed browser opens is folded into it.
+/// One detection serves all of this, as it happens on every link.
 ///
 /// The file is written only if something changed, and one that cannot be read
 /// as a config is left exactly as it is.
@@ -205,7 +207,9 @@ pub fn load_and_detect(
     let browsers = detect();
     let config = match config::try_load_from(path) {
         Ok(mut config) => {
-            if migrate(&mut config, &browsers)
+            let moved = migrate(&mut config, &browsers);
+            let folded = crate::fold::fold(&mut config, &browsers);
+            if (moved || folded)
                 && let Err(e) = config::save_to(&config, path)
             {
                 eprintln!("silo: failed to save config: {e}");
@@ -572,5 +576,41 @@ mod tests {
         assert_eq!(browsers.len(), detected().len());
         assert_eq!(config.fallback_browser, Some(browser(FF, Some(ONE))));
         assert_eq!(config::try_load_from(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn a_custom_browser_is_folded_with_the_migration_and_saved_once() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let folder = dir.path().join("ff/bb.Profile 1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let args = format!("--profile \"{}\"", folder.display());
+        let mut profile = entry(FF, Some(&args), &[], false);
+        profile.exec = "firefox %u".into();
+        profile.display_name = "Firefox - Fox2".into();
+        let detect = || vec![profile.clone()];
+
+        let old = Config {
+            custom_browsers: vec![config::CustomBrowser {
+                name: "Work".into(),
+                command: "firefox".into(),
+                args: Some(args.clone()),
+            }],
+            rules: vec![rule("a.com", "custom:Work", Some(&args))],
+            ..Config::default()
+        };
+        config::save_to(&old, &path).unwrap();
+
+        let (config, _) = load_and_detect(&path, detect);
+
+        assert!(config.custom_browsers.is_empty());
+        assert_eq!(config.rules[0].browser, Some(browser(FF, Some(&args))));
+        assert_eq!(config::try_load_from(&path).unwrap(), config);
+
+        // nothing left to fold: the file is not written again
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (again, _) = load_and_detect(&path, detect);
+        assert_eq!(again, config);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), written);
     }
 }

@@ -455,6 +455,13 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         .build();
     outer.append(&content);
     outer.append(&hint);
+    let already_listed = gtk::Label::builder()
+        .css_classes(["error", "caption"])
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .visible(false)
+        .build();
+    outer.append(&already_listed);
 
     let dialog = adw::AlertDialog::builder()
         .heading("Add custom browser")
@@ -466,17 +473,38 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
     dialog.set_default_response(Some("add"));
     // Enter in a field presses Add, so Add waits for a name and a command
     dialog.set_response_enabled("add", false);
+    // Add waits for a name and a command, and refuses a browser that Silo
+    // would fold into one it already lists.
+    let config_now = config::load();
+    let detected = silo_core::browser::discover();
     let update_add = {
         let dialog = dialog.clone();
         let name_row = name_row.clone();
         let command_row = command_row.clone();
+        let args_row = args_row.clone();
+        let already_listed = already_listed.clone();
         move |_: &adw::EntryRow| {
-            let filled = !name_row.text().trim().is_empty() && !command_row.text().trim().is_empty();
-            dialog.set_response_enabled("add", filled);
+            let name = name_row.text().trim().to_string();
+            let command = command_row.text().trim().to_string();
+            let args = args_row.text().trim().to_string();
+            let listed_as = (!command.is_empty())
+                .then(|| config::CustomBrowser {
+                    name: name.clone(),
+                    command: command.clone(),
+                    args: (!args.is_empty()).then_some(args),
+                })
+                .and_then(|custom| silo_core::fold::already_listed(&config_now, &detected, &custom));
+            already_listed.set_visible(listed_as.is_some());
+            if let Some(shown) = &listed_as {
+                already_listed.set_label(&format!("Silo already lists this browser as \"{shown}\"."));
+            }
+            let filled = !name.is_empty() && !command.is_empty();
+            dialog.set_response_enabled("add", filled && listed_as.is_none());
         }
     };
     name_row.connect_changed(update_add.clone());
-    command_row.connect_changed(update_add);
+    command_row.connect_changed(update_add.clone());
+    args_row.connect_changed(update_add);
 
     let name_ref = name_row.clone();
     let command_ref = command_row.clone();

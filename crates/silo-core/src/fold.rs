@@ -1,0 +1,618 @@
+//! Folds a custom browser into the browser Silo already lists, when it runs
+//! exactly what that one runs.
+
+use crate::browser::BrowserEntry;
+use crate::config::{BrowserOverride, BrowserRef, Config, CustomBrowser};
+use crate::{launcher, migrate};
+use std::path::{Path, PathBuf};
+
+/// Replaces each custom browser that opens exactly what a listed browser
+/// opens with that browser. Returns whether anything changed.
+///
+/// A custom browser is folded when it would start the same program with the
+/// same arguments as one listed browser (see `same_launch`), and only that
+/// one. The rules and fallback that named it name the listed browser, the
+/// custom browser's name becomes the listed browser's chosen name unless it
+/// has one or another browser shows that name, a hidden browser is shown
+/// again, and the custom browser is deleted.
+pub fn fold(config: &mut Config, browsers: &[BrowserEntry]) -> bool {
+    let before = config.clone();
+    let path = path_folders();
+    let mut index = 0;
+
+    while index < config.custom_browsers.len() {
+        let custom = config.custom_browsers[index].clone();
+        let alone = config.custom_browsers.iter().filter(|c| c.name == custom.name).count() == 1;
+        let Some(entry) = alone.then(|| listed_for(&custom, browsers, &path)).flatten() else {
+            index += 1;
+            continue;
+        };
+
+        let old = BrowserRef { desktop_file: format!("custom:{}", custom.name), args: custom.args.clone() };
+        let new = BrowserRef { desktop_file: entry.desktop_file.clone(), args: entry.profile_args.clone() };
+        let saved = config
+            .rules
+            .iter_mut()
+            .filter_map(|r| r.browser.as_mut())
+            .chain(config.fallback_browser.as_mut());
+        for reference in saved {
+            if *reference == old {
+                *reference = new.clone();
+            }
+        }
+
+        config.custom_browsers.remove(index);
+        let others: Vec<String> = shown_names(config, browsers)
+            .into_iter()
+            .filter(|(e, _)| !std::ptr::eq(*e, entry))
+            .map(|(_, name)| name)
+            .chain(config.custom_browsers.iter().map(|c| c.name.clone()))
+            .collect();
+        tidy_override(config, entry, &custom.name, &others);
+    }
+
+    *config != before
+}
+
+/// The name Settings shows for the browser a custom browser would be folded
+/// into, if there is one.
+pub fn already_listed(config: &Config, browsers: &[BrowserEntry], custom: &CustomBrowser) -> Option<String> {
+    let entry = listed_for(custom, browsers, &path_folders())?;
+    shown_names(config, browsers)
+        .into_iter()
+        .find(|(e, _)| std::ptr::eq(*e, entry))
+        .map(|(_, name)| name)
+}
+
+/// Each browser with the name Settings shows for it.
+fn shown_names<'a>(config: &Config, browsers: &'a [BrowserEntry]) -> Vec<(&'a BrowserEntry, String)> {
+    browsers
+        .iter()
+        .map(|entry| {
+            let chosen = config
+                .browser_overrides
+                .iter()
+                .find(|o| o.desktop_file == entry.desktop_file && o.profile_args == entry.profile_args)
+                .and_then(|o| o.display_name.clone());
+            (entry, chosen.unwrap_or_else(|| entry.display_name.clone()))
+        })
+        .collect()
+}
+
+/// Shows the browser again if it was hidden, and gives it the custom
+/// browser's name if it has no chosen name and no other browser shows it.
+fn tidy_override(config: &mut Config, entry: &BrowserEntry, name: &str, others: &[String]) {
+    let at = config
+        .browser_overrides
+        .iter()
+        .position(|o| o.desktop_file == entry.desktop_file && o.profile_args == entry.profile_args);
+    let mut over = at.map(|i| config.browser_overrides[i].clone()).unwrap_or_else(|| BrowserOverride {
+        desktop_file: entry.desktop_file.clone(),
+        profile_args: entry.profile_args.clone(),
+        display_name: None,
+        hidden: false,
+    });
+
+    over.hidden = false;
+    if over.display_name.is_none() && name != entry.display_name && !others.iter().any(|n| n == name) {
+        over.display_name = Some(name.to_string());
+    }
+
+    match (at, over.display_name.is_some()) {
+        (Some(i), true) => config.browser_overrides[i] = over,
+        (Some(i), false) => {
+            config.browser_overrides.remove(i);
+        }
+        (None, true) => config.browser_overrides.push(over),
+        (None, false) => {}
+    }
+}
+
+fn path_folders() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default()
+}
+
+/// The one browser in `browsers` that `custom` opens exactly as it does.
+fn listed_for<'a>(custom: &CustomBrowser, browsers: &'a [BrowserEntry], path: &[PathBuf]) -> Option<&'a BrowserEntry> {
+    let own = crate::browser::custom_entries(&Config { custom_browsers: vec![custom.clone()], ..Config::default() })
+        .pop()?;
+    let words = launcher::words(&own, None).ok()?;
+    let listed: Vec<(&BrowserEntry, Vec<String>)> = browsers
+        .iter()
+        .filter(|b| !b.partial)
+        .filter_map(|b| Some((b, launcher::words(b, None).ok()?)))
+        .collect();
+
+    let exact: Vec<_> = listed
+        .iter()
+        .filter(|(_, theirs)| same_launch(&words, theirs, path, &|ours, theirs| same_folder(ours, theirs)))
+        .collect();
+    if let [(entry, _)] = exact[..] {
+        return Some(entry);
+    }
+    if !exact.is_empty() {
+        return None;
+    }
+
+    // The profile folder has moved, as when a browser's folder went from
+    // ~/.mozilla/firefox to ~/.config/mozilla/firefox. A profile keeps its
+    // folder name when it moves, so it is the one listed profile with that
+    // name, once the old folder is certainly gone.
+    let moved: Vec<_> = listed
+        .iter()
+        .filter(|(_, theirs)| {
+            same_launch(&words, theirs, path, &|ours, theirs| {
+                migrate::is_gone(Path::new(ours))
+                    && Path::new(theirs).exists()
+                    && Path::new(ours).file_name().is_some_and(|n| Some(n) == Path::new(theirs).file_name())
+            })
+        })
+        .collect();
+    match moved[..] {
+        [(entry, _)] => Some(entry),
+        [] => None,
+        _ => {
+            eprintln!(
+                "silo: more than one browser matches the custom browser {}, so it stays as it is",
+                custom.name
+            );
+            None
+        }
+    }
+}
+
+/// Whether the words of a custom browser start the same program with the same
+/// arguments as the words of a listed one. The profile folder after
+/// `--profile` (or `-profile`, which Firefox reads the same) is compared by
+/// `folders`; every other word must be equal.
+fn same_launch(
+    ours: &[String],
+    theirs: &[String],
+    path: &[PathBuf],
+    folders: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    if ours.len() != theirs.len() || ours.is_empty() || !same_program(&ours[0], &theirs[0], path) {
+        return false;
+    }
+    let flag = |word: &str| word == "--profile" || word == "-profile";
+    let mut at = 1;
+    while at < ours.len() {
+        if flag(&theirs[at]) && flag(&ours[at]) && at + 1 < ours.len() {
+            if !folders(&ours[at + 1], &theirs[at + 1]) {
+                return false;
+            }
+            at += 2;
+        } else if ours[at] == theirs[at] {
+            at += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two program words are the same program: the same word, the same file once the
+/// path is searched and links are followed, or a bare command word that is the
+/// file name of the other, which stands for the system's program of that name.
+fn same_program(ours: &str, theirs: &str, path: &[PathBuf]) -> bool {
+    if ours == theirs {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (resolve(ours, path), resolve(theirs, path))
+        && a == b
+    {
+        return true;
+    }
+    !ours.contains('/') && Path::new(theirs).file_name().is_some_and(|name| name == ours)
+}
+
+/// The file a program word runs: a word with a `/` is a path, any other is
+/// looked for in `path`, as a command is run.
+fn resolve(word: &str, path: &[PathBuf]) -> Option<PathBuf> {
+    if word.contains('/') {
+        return std::fs::canonicalize(word).ok();
+    }
+    path.iter()
+        .map(|folder| folder.join(word))
+        .find(|candidate| candidate.is_file())
+        .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+}
+
+/// Whether two folders are the same folder on disk. Both must be there.
+fn same_folder(ours: &str, theirs: &str) -> bool {
+    match (std::fs::canonicalize(ours), std::fs::canonicalize(theirs)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Rule;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    const FF: &str = "org.mozilla.firefox.desktop";
+
+    struct World {
+        dir: TempDir,
+        program: PathBuf,
+        fox2: PathBuf,
+        orig: PathBuf,
+    }
+
+    fn world() -> World {
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("lib/firefox");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("firefox");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fox2 = dir.path().join("ff/bb.Profile 1");
+        let orig = dir.path().join("ff/aa.default-release");
+        std::fs::create_dir_all(&fox2).unwrap();
+        std::fs::create_dir_all(&orig).unwrap();
+        World { dir, program, fox2, orig }
+    }
+
+    fn quoted(path: &Path) -> String {
+        format!("--profile {}", shlex::try_quote(&path.to_string_lossy()).unwrap())
+    }
+
+    fn found(desktop: &str, name: &str, exec: &str, args: Option<String>) -> BrowserEntry {
+        BrowserEntry {
+            desktop_file: desktop.into(),
+            display_name: name.into(),
+            icon: String::new(),
+            profile_args: args,
+            exec: exec.into(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        }
+    }
+
+    fn firefox(w: &World) -> Vec<BrowserEntry> {
+        let exec = format!("{} %u", w.program.display());
+        vec![
+            found(FF, "Firefox - Original profile", &exec, Some(quoted(&w.orig))),
+            found(FF, "Firefox - Fox2", &exec, Some(quoted(&w.fox2))),
+            found("brave-browser.desktop", "Brave - Person 1", "brave-browser %U", Some("--profile-directory='Person 1'".into())),
+        ]
+    }
+
+    fn custom(name: &str, command: &str, args: Option<String>) -> CustomBrowser {
+        CustomBrowser { name: name.into(), command: command.into(), args }
+    }
+
+    fn rule(pattern: &str, desktop: &str, args: Option<String>) -> Rule {
+        Rule { pattern: pattern.into(), browser: Some(BrowserRef { desktop_file: desktop.into(), args }) }
+    }
+
+    fn config_with(customs: Vec<CustomBrowser>) -> Config {
+        Config { custom_browsers: customs, ..Config::default() }
+    }
+
+    fn fox2_ref(w: &World) -> BrowserRef {
+        BrowserRef { desktop_file: FF.into(), args: Some(quoted(&w.fox2)) }
+    }
+
+    #[test]
+    fn a_custom_browser_for_a_profile_is_folded_into_it() {
+        let w = world();
+        let args = quoted(&w.fox2);
+        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(args.clone()))]);
+        config.rules = vec![
+            rule("a.com", "custom:Work", Some(args.clone())),
+            rule("b.com", "vivaldi.desktop", None),
+            rule("c.com", "custom:Work", Some(args.clone())),
+        ];
+        config.fallback_browser = Some(BrowserRef { desktop_file: "custom:Work".into(), args: Some(args) });
+
+        assert!(fold(&mut config, &firefox(&w)));
+
+        assert!(config.custom_browsers.is_empty());
+        assert_eq!(config.rules[0].browser, Some(fox2_ref(&w)));
+        assert_eq!(config.rules[1].browser.as_ref().unwrap().desktop_file, "vivaldi.desktop");
+        assert_eq!(config.rules[2].browser, Some(fox2_ref(&w)));
+        assert_eq!(config.fallback_browser, Some(fox2_ref(&w)));
+        assert_eq!(config.rules.iter().map(|r| r.pattern.as_str()).collect::<Vec<_>>(), ["a.com", "b.com", "c.com"]);
+        // the custom browser's name goes onto the profile
+        assert_eq!(config.browser_overrides.len(), 1);
+        assert_eq!(config.browser_overrides[0].display_name.as_deref(), Some("Work"));
+        assert!(!config.browser_overrides[0].hidden);
+    }
+
+    #[test]
+    fn a_hidden_profile_is_shown_again() {
+        let w = world();
+        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        config.browser_overrides = vec![BrowserOverride {
+            desktop_file: FF.into(),
+            profile_args: Some(quoted(&w.fox2)),
+            display_name: None,
+            hidden: true,
+        }];
+
+        assert!(fold(&mut config, &firefox(&w)));
+
+        assert_eq!(config.browser_overrides.len(), 1);
+        assert!(!config.browser_overrides[0].hidden);
+        assert_eq!(config.browser_overrides[0].display_name.as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn a_name_the_profile_already_has_is_kept() {
+        let w = world();
+        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        config.browser_overrides = vec![BrowserOverride {
+            desktop_file: FF.into(),
+            profile_args: Some(quoted(&w.fox2)),
+            display_name: Some("Mine".into()),
+            hidden: false,
+        }];
+
+        assert!(fold(&mut config, &firefox(&w)));
+        assert_eq!(config.browser_overrides[0].display_name.as_deref(), Some("Mine"));
+    }
+
+    #[test]
+    fn a_name_equal_to_the_one_shown_adds_no_override() {
+        let w = world();
+        let mut config = config_with(vec![custom("Firefox - Fox2", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        assert!(fold(&mut config, &firefox(&w)));
+        assert!(config.browser_overrides.is_empty());
+        assert!(config.custom_browsers.is_empty());
+    }
+
+    #[test]
+    fn a_name_another_entry_shows_is_not_taken_but_the_rules_still_move() {
+        let w = world();
+        let mut config = config_with(vec![custom("Firefox - Original profile", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        config.rules = vec![rule("a.com", "custom:Firefox - Original profile", Some(quoted(&w.fox2)))];
+
+        assert!(fold(&mut config, &firefox(&w)));
+
+        assert!(config.browser_overrides.is_empty());
+        assert_eq!(config.rules[0].browser, Some(fox2_ref(&w)));
+    }
+
+    #[test]
+    fn the_flag_spellings_quotes_and_symlinked_folders_all_match() {
+        let w = world();
+        let link = w.dir.path().join("link");
+        std::os::unix::fs::symlink(w.dir.path().join("ff"), &link).unwrap();
+        let program = w.program.to_string_lossy().to_string();
+        let folder = w.fox2.to_string_lossy().to_string();
+        let through_link = link.join("bb.Profile 1").to_string_lossy().to_string();
+        for args in [
+            format!("--profile \"{folder}\""),
+            format!("-profile '{folder}'"),
+            format!("--profile \"{through_link}\""),
+        ] {
+            let mut config = config_with(vec![custom("Work", &program, Some(args.clone()))]);
+            assert!(fold(&mut config, &firefox(&w)), "{args}");
+            assert!(config.custom_browsers.is_empty(), "{args}");
+        }
+    }
+
+    #[test]
+    fn a_bare_command_is_the_system_program_the_desktop_entry_runs() {
+        // as on Arch: the entry runs the program in the library folder and
+        // `firefox` is the wrapper on the path
+        let w = world();
+        let mut config = config_with(vec![custom("Work", "firefox", Some(quoted(&w.fox2)))]);
+        assert!(fold(&mut config, &firefox(&w)));
+        assert!(config.custom_browsers.is_empty());
+
+        // a path to another file of that name is a different program
+        let other = w.dir.path().join("Apps/firefox");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "#!/bin/sh\n").unwrap();
+        let mut config = config_with(vec![custom("Nightly", &other.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        let before = config.clone();
+        assert!(!fold(&mut config, &firefox(&w)));
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn a_program_reached_by_another_path_to_the_same_file_matches() {
+        let w = world();
+        let link = w.dir.path().join("bin-firefox");
+        std::os::unix::fs::symlink(&w.program, &link).unwrap();
+        let mut config = config_with(vec![custom("Work", &link.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        assert!(fold(&mut config, &firefox(&w)));
+    }
+
+    #[test]
+    fn a_home_folder_tilde_is_read_as_the_launcher_reads_it() {
+        let home = dirs::home_dir().unwrap();
+        let entry = found("qb.desktop", "qutebrowser", "/usr/bin/qutebrowser %u", Some(format!("--basedir {}/qb", home.display())));
+        let mut config = config_with(vec![custom("Qute", "/usr/bin/qutebrowser", Some("--basedir ~/qb".into()))]);
+        assert!(fold(&mut config, &[entry]));
+    }
+
+    #[test]
+    fn a_browser_with_no_profiles_folds_into_the_one_listed() {
+        let entry = found("org.qutebrowser.qutebrowser.desktop", "qutebrowser", "qutebrowser %u", None);
+        let mut config = config_with(vec![custom("My qute", "qutebrowser", None)]);
+        config.rules = vec![rule("a.com", "custom:My qute", None)];
+
+        assert!(fold(&mut config, std::slice::from_ref(&entry)));
+
+        assert!(config.custom_browsers.is_empty());
+        let moved = config.rules[0].browser.as_ref().unwrap();
+        assert_eq!(moved.desktop_file, "org.qutebrowser.qutebrowser.desktop");
+        assert_eq!(moved.args, None);
+        assert_eq!(config.browser_overrides[0].display_name.as_deref(), Some("My qute"));
+    }
+
+    #[test]
+    fn chromium_folds_only_on_the_same_profile_directory_and_nothing_more() {
+        let w = world();
+        let mut config = config_with(vec![custom("P1", "brave-browser", Some("--profile-directory='Person 1'".into()))]);
+        assert!(fold(&mut config, &firefox(&w)));
+        assert_eq!(config.rules.len(), 0);
+
+        for args in ["--profile-directory=Default", "--profile-directory='Person 1' --user-data-dir=/x"] {
+            let mut config = config_with(vec![custom("P1", "brave-browser", Some(args.into()))]);
+            let before = config.clone();
+            assert!(!fold(&mut config, &firefox(&w)), "{args}");
+            assert_eq!(config, before, "{args}");
+        }
+    }
+
+    #[test]
+    fn anything_that_differs_leaves_the_custom_browser_exactly_as_it_is() {
+        let w = world();
+        let program = w.program.to_string_lossy().to_string();
+        let missing = w.dir.path().join("ff/none");
+        let cases: Vec<(String, Option<String>)> = vec![
+            ("/usr/bin/other-browser".into(), Some(quoted(&w.fox2))),
+            (program.clone(), Some(format!("{} --new-window", quoted(&w.fox2)))),
+            (program.clone(), Some(format!("--profile={}", w.fox2.display()))),
+            (program.clone(), Some(quoted(&missing))),
+            (program.clone(), Some("-P Fox2".into())),
+            (program.clone(), None),
+            ("flatpak".into(), Some(format!("run org.mozilla.firefox {}", quoted(&w.fox2)))),
+            (program.clone(), Some("--profile ~/no/such/folder".into())),
+        ];
+        for (command, args) in cases {
+            let mut config = config_with(vec![custom("X", &command, args.clone())]);
+            config.rules = vec![rule("a.com", "custom:X", args.clone())];
+            let before = config.clone();
+            assert!(!fold(&mut config, &firefox(&w)), "{command} {args:?}");
+            assert_eq!(config, before, "{command} {args:?}");
+        }
+    }
+
+    #[test]
+    fn a_partial_entry_is_never_folded_onto() {
+        let w = world();
+        let mut browsers = firefox(&w);
+        browsers[1].partial = true;
+        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        let before = config.clone();
+        assert!(!fold(&mut config, &browsers));
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn two_entries_that_would_both_match_leave_it_alone() {
+        let w = world();
+        let mut browsers = firefox(&w);
+        browsers.push(browsers[1].clone());
+        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        let before = config.clone();
+        assert!(!fold(&mut config, &browsers));
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn two_custom_browsers_for_one_profile_both_go_and_the_first_names_it() {
+        let w = world();
+        let program = w.program.to_string_lossy().to_string();
+        let mut config = config_with(vec![
+            custom("First", &program, Some(quoted(&w.fox2))),
+            custom("Second", "firefox", Some(format!("-profile '{}'", w.fox2.display()))),
+        ]);
+        config.rules = vec![
+            rule("a.com", "custom:First", Some(quoted(&w.fox2))),
+            rule("b.com", "custom:Second", Some(format!("-profile '{}'", w.fox2.display()))),
+        ];
+
+        assert!(fold(&mut config, &firefox(&w)));
+
+        assert!(config.custom_browsers.is_empty());
+        assert_eq!(config.rules[0].browser, Some(fox2_ref(&w)));
+        assert_eq!(config.rules[1].browser, Some(fox2_ref(&w)));
+        assert_eq!(config.browser_overrides.len(), 1);
+        assert_eq!(config.browser_overrides[0].display_name.as_deref(), Some("First"));
+    }
+
+    #[test]
+    fn two_custom_browsers_with_one_name_are_left_alone() {
+        let w = world();
+        let program = w.program.to_string_lossy().to_string();
+        let mut config = config_with(vec![
+            custom("Same", &program, Some(quoted(&w.fox2))),
+            custom("Same", &program, Some(quoted(&w.orig))),
+        ]);
+        let before = config.clone();
+        assert!(!fold(&mut config, &firefox(&w)));
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn a_rule_naming_the_custom_browser_with_other_arguments_stays() {
+        let w = world();
+        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        config.rules = vec![rule("a.com", "custom:Work", Some("--other".into()))];
+        let rules = config.rules.clone();
+        assert!(fold(&mut config, &firefox(&w)));
+        assert_eq!(config.rules, rules);
+    }
+
+    #[test]
+    fn a_folder_that_has_moved_folds_only_when_it_is_certainly_gone() {
+        let w = world();
+        let program = w.program.to_string_lossy().to_string();
+        // the old folder and its parent are gone; one listed profile has the name
+        let old = w.dir.path().join("old-mozilla/firefox/bb.Profile 1");
+        let mut config = config_with(vec![custom("Work", &program, Some(quoted(&old)))]);
+        config.rules = vec![rule("a.com", "custom:Work", Some(quoted(&old)))];
+        assert!(fold(&mut config, &firefox(&w)));
+        assert!(config.custom_browsers.is_empty());
+        assert_eq!(config.rules[0].browser, Some(fox2_ref(&w)));
+
+        // the old parent is still there: the folder is missing, not gone
+        std::fs::create_dir_all(w.dir.path().join("old-mozilla/firefox")).unwrap();
+        let mut config = config_with(vec![custom("Work", &program, Some(quoted(&old)))]);
+        let before = config.clone();
+        assert!(!fold(&mut config, &firefox(&w)));
+        assert_eq!(config, before);
+
+        // two listed profiles with that folder name
+        let gone = w.dir.path().join("gone-parent/x/bb.Profile 1");
+        let mut browsers = firefox(&w);
+        let twin = w.dir.path().join("ff2/bb.Profile 1");
+        std::fs::create_dir_all(&twin).unwrap();
+        let exec = format!("{} %u", w.program.display());
+        browsers.push(found(FF, "Firefox - Twin", &exec, Some(quoted(&twin))));
+        let mut config = config_with(vec![custom("Work", &program, Some(quoted(&gone)))]);
+        let before = config.clone();
+        assert!(!fold(&mut config, &browsers));
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn folding_twice_changes_nothing_the_second_time() {
+        let w = world();
+        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
+        assert!(fold(&mut config, &firefox(&w)));
+        let after = config.clone();
+        assert!(!fold(&mut config, &firefox(&w)));
+        assert_eq!(config, after);
+    }
+
+    #[test]
+    fn the_dialog_is_told_the_name_of_the_browser_it_would_fold_into() {
+        let w = world();
+        let browsers = firefox(&w);
+        let config = Config {
+            browser_overrides: vec![BrowserOverride {
+                desktop_file: FF.into(),
+                profile_args: Some(quoted(&w.fox2)),
+                display_name: Some("Fox two".into()),
+                hidden: true,
+            }],
+            ..Config::default()
+        };
+        let same = custom("New", "firefox", Some(quoted(&w.fox2)));
+        assert_eq!(already_listed(&config, &browsers, &same).as_deref(), Some("Fox two"));
+        let other = custom("New", "firefox", Some("--profile /nowhere".into()));
+        assert_eq!(already_listed(&config, &browsers, &other), None);
+    }
+}
