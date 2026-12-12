@@ -400,14 +400,29 @@ pub fn show(
     {
         let window_for_focus = window.clone();
         let had_focus = std::cell::Cell::new(false);
+        let closing = Rc::new(std::cell::Cell::new(false));
         toplevel.connect_notify_local(Some("state"), move |toplevel, _| {
             let focused = toplevel
                 .state()
                 .contains(gtk::gdk::ToplevelState::FOCUSED);
             if focused {
                 had_focus.set(true);
-            } else if had_focus.get() {
-                window_for_focus.close();
+            } else if had_focus.get() && !closing.replace(true) {
+                // GTK emits this change from inside its handling of the
+                // compositor's configure event and keeps using the window's
+                // surface once the handler returns. Closing the window here
+                // destroys that surface under GTK and Silo crashes, so the
+                // close waits until GTK has finished, and happens only if the
+                // window still has no focus by then.
+                let window = window_for_focus.clone();
+                let toplevel = toplevel.clone();
+                let closing = closing.clone();
+                gtk::glib::idle_add_local_once(move || {
+                    closing.set(false);
+                    if !toplevel.state().contains(gtk::gdk::ToplevelState::FOCUSED) {
+                        window.close();
+                    }
+                });
             }
         });
     }
