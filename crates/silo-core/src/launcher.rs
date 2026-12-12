@@ -52,8 +52,16 @@ impl From<&str> for LaunchError {
 /// are run, with a leading `~` in a word taken as the home folder. Without a
 /// link, the same words with the link left out.
 pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, LaunchError> {
-    let parts = shlex::split(&entry.exec)
-        .ok_or_else(|| LaunchError::UnclosedQuoteInCommand { command: entry.exec.clone() })?;
+    let whole = entry
+        .desktop_file
+        .starts_with("custom:")
+        .then(|| dirs::home_dir().and_then(|home| program_words(&entry.exec, &home, Path::is_file)))
+        .flatten();
+    let parts = match whole {
+        Some(program) => vec![program],
+        None => shlex::split(&entry.exec)
+            .ok_or_else(|| LaunchError::UnclosedQuoteInCommand { command: entry.exec.clone() })?,
+    };
     if parts.is_empty() {
         return Err("empty Exec line".into());
     }
@@ -79,6 +87,23 @@ pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, Lau
     }
 
     Ok(words)
+}
+
+/// The program a custom browser's command names when the whole command is one
+/// file: it holds a `/` and, with a leading `~` taken as `home`, `is_file`
+/// says it is a file. Such a command is the program as it stands, spaces and
+/// quotes included, which is what the Browse button puts in the box. `None`
+/// for anything else, which is split into words. A bare word never counts,
+/// so it cannot match a file of that name in the folder Silo started from.
+fn program_words(command: &str, home: &Path, is_file: impl Fn(&Path) -> bool) -> Option<String> {
+    if !command.contains('/') {
+        return None;
+    }
+    let program = match command.strip_prefix('~') {
+        Some(rest) if rest.starts_with('/') => format!("{}{rest}", home.display()),
+        _ => command.to_string(),
+    };
+    is_file(Path::new(&program)).then_some(program)
 }
 
 /// A word that is `~` or starts with `~/` names the home folder, as it does in
@@ -109,8 +134,7 @@ pub fn launch(entry: &BrowserEntry, url: &str) -> Result<(), LaunchError> {
     }
 
     cmd.spawn().map_err(|e| {
-        let file = find_on_path(executable, &path_folders()).unwrap_or_else(|| PathBuf::from(executable));
-        classify(&e, executable, &file)
+        classify(&e, executable, find_on_path(executable, &path_folders()).as_deref())
     })?;
 
     Ok(())
@@ -156,17 +180,18 @@ const ENOEXEC: i32 = 8;
 
 /// Says why starting `program` failed with `error`. `file` is what the program
 /// word names on disk: the word itself when it holds a `/`, otherwise the file
-/// found for it on the PATH. A permission failure that is neither a folder
+/// found for it on the PATH, with `None` for a bare word that is in none of
+/// its folders. A permission failure that is neither a folder
 /// nor a file with no execute bit at all is left as the system's own message,
 /// because none of the specific messages would be true of it.
-pub fn classify(error: &io::Error, program: &str, file: &Path) -> LaunchError {
+pub fn classify(error: &io::Error, program: &str, file: Option<&Path>) -> LaunchError {
     let message = format!("failed to launch {program}: {error}");
     let program = program.to_string();
     if error.kind() == io::ErrorKind::NotFound {
         // The system also reports a missing file when a script exists but the
         // interpreter named on its `#!` line does not, so the program is only
         // called missing when nothing is there.
-        if file.exists() {
+        if file.is_some_and(Path::exists) {
             return LaunchError::Other(message);
         }
         return LaunchError::NotFound { program, message };
@@ -175,6 +200,7 @@ pub fn classify(error: &io::Error, program: &str, file: &Path) -> LaunchError {
         return LaunchError::NotAProgram { program, message };
     }
     if error.kind() == io::ErrorKind::PermissionDenied {
+        let file = file.unwrap_or(Path::new(""));
         if file.is_dir() {
             return LaunchError::Folder { program, message };
         }
@@ -201,10 +227,10 @@ pub fn check(command: &str, args: Option<&str>) -> Result<(), LaunchError> {
     }
 }
 
-/// Whether `command`, with a leading `~` taken as the home folder, names an
-/// existing file.
+/// Whether `command` is one existing file, as `words` reads a custom browser's
+/// command.
 fn is_existing_file(command: &str) -> bool {
-    command.contains('/') && Path::new(&expand_home(command)).is_file()
+    dirs::home_dir().is_some_and(|home| program_words(command, &home, Path::is_file).is_some())
 }
 
 /// Whether the program a custom browser's command runs is certainly not there:
@@ -377,12 +403,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         // An executable file, for instance on a drive mounted without permission to run programs.
         let file = file_with_mode(temp.path(), "browser", b"#!/bin/sh\n", 0o755);
-        assert!(matches!(classify(&denied, &file, Path::new(&file)), LaunchError::Other(_)));
+        assert!(matches!(classify(&denied, &file, Some(Path::new(&file))), LaunchError::Other(_)));
         // A bare word that is on no PATH folder.
-        assert!(matches!(classify(&denied, "nosuchbrowser", Path::new("nosuchbrowser")), LaunchError::Other(_)));
+        assert!(matches!(classify(&denied, "nosuchbrowser", None), LaunchError::Other(_)));
         // Another error altogether.
         let other = io::Error::from_raw_os_error(5);
-        assert!(matches!(classify(&other, &file, Path::new(&file)), LaunchError::Other(_)));
+        assert!(matches!(classify(&other, &file, Some(Path::new(&file))), LaunchError::Other(_)));
+    }
+
+    #[test]
+    fn a_bare_word_on_no_path_folder_is_not_found_even_if_the_current_folder_has_a_file_of_that_name() {
+        assert!(Path::new("Cargo.toml").is_file());
+        let missing = io::Error::from_raw_os_error(2);
+        assert!(matches!(classify(&missing, "Cargo.toml", None), LaunchError::NotFound { .. }));
     }
 
     #[test]
@@ -392,7 +425,7 @@ mod tests {
         let folders = [temp.path().to_path_buf()];
         let denied = io::Error::from_raw_os_error(13);
         let file = find_on_path("mybrowser", &folders).unwrap();
-        assert!(matches!(classify(&denied, "mybrowser", &file), LaunchError::NotAllowedToRun { .. }));
+        assert!(matches!(classify(&denied, "mybrowser", Some(&file)), LaunchError::NotAllowedToRun { .. }));
         assert_eq!(find_on_path("absent", &folders), None);
         assert_eq!(find_on_path("/a/b", &folders), Some(PathBuf::from("/a/b")));
     }
@@ -502,6 +535,59 @@ mod tests {
     fn the_dialog_check_does_not_report_what_it_cannot_split_or_an_empty_command() {
         assert!(!program_is_missing("\"/nonexistent/b", &[]));
         assert!(!program_is_missing("", &[]));
+    }
+
+    fn spaced_file() -> (tempfile::TempDir, String) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("My Apps")).unwrap();
+        let file = file_with_mode(&temp.path().join("My Apps"), "browser", b"#!/bin/sh\n", 0o755);
+        (temp, file)
+    }
+
+    #[test]
+    fn a_command_that_is_a_file_with_a_space_in_its_path_is_the_program() {
+        let (_temp, file) = spaced_file();
+        let custom = entry(&file, Some("--new-window"));
+        assert_eq!(
+            words(&custom, Some("https://x.org/")).unwrap(),
+            [file, "--new-window".to_string(), "https://x.org/".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_home_folder_path_with_a_space_is_the_program() {
+        let home = Path::new("/h/fake home");
+        let is_file = |p: &Path| p == Path::new("/h/fake home/My Apps/browser");
+        assert_eq!(
+            program_words("~/My Apps/browser", home, is_file),
+            Some("/h/fake home/My Apps/browser".to_string())
+        );
+        assert_eq!(program_words("~/My Apps/other", home, is_file), None);
+    }
+
+    #[test]
+    fn a_command_that_is_not_a_file_is_split_as_before() {
+        let custom = entry("flatpak run org.x.App", None);
+        assert_eq!(
+            words(&custom, Some("https://x.org/")).unwrap(),
+            ["flatpak", "run", "org.x.App", "https://x.org/"]
+        );
+        assert_eq!(program_words("/opt/My Apps/absent", Path::new("/h"), |_| false), None);
+    }
+
+    #[test]
+    fn a_bare_word_is_never_taken_from_the_current_folder() {
+        // `Cargo.toml` is a file in the folder the tests run in
+        assert!(Path::new("Cargo.toml").is_file());
+        assert_eq!(program_words("Cargo.toml", Path::new("/h"), Path::is_file), None);
+        assert_eq!(words(&entry("Cargo.toml --x", None), None).unwrap(), ["Cargo.toml", "--x"]);
+    }
+
+    #[test]
+    fn a_found_browser_exec_is_split_as_its_desktop_entry_says() {
+        let (_temp, file) = spaced_file();
+        let found = BrowserEntry { desktop_file: "browser.desktop".into(), ..entry(&file, None) };
+        assert_eq!(words(&found, None).unwrap()[0], file.split(' ').next().unwrap());
     }
 
     #[test]

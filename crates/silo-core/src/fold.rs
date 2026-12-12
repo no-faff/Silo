@@ -316,6 +316,23 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_browser_whose_path_has_a_space_folds_into_the_same_program() {
+        let w = world();
+        let spaced = w.dir.path().join("My Apps/firefox");
+        std::fs::create_dir_all(spaced.parent().unwrap()).unwrap();
+        std::fs::write(&spaced, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&spaced, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = quoted(&w.fox2);
+        let listed_exec = format!("{} %u", shlex::try_quote(&spaced.to_string_lossy()).unwrap());
+        let browsers = vec![found(FF, "Firefox - Fox2", &listed_exec, Some(args.clone()))];
+        let mut config = config_with(vec![custom("Work", &spaced.to_string_lossy(), Some(args))]);
+
+        assert!(fold(&mut config, &browsers));
+
+        assert!(config.custom_browsers.is_empty());
+    }
+
+    #[test]
     fn a_hidden_profile_is_shown_again() {
         let w = world();
         let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
