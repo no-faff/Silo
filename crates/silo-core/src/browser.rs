@@ -369,8 +369,8 @@ fn chromium_entries(de: &desktop::DesktopEntry, profiles: Vec<(String, String)>)
         .collect()
 }
 
-/// Like discover(), but applies overrides (hiding, name changes) and appends
-/// custom browsers from the config.
+/// Like discover(), but adds the custom browsers from the config and applies
+/// overrides (hiding, name changes) and the saved order to all of them.
 pub fn discover_with_config(config: &crate::config::Config) -> Vec<BrowserEntry> {
     with_config(discover(), config)
 }
