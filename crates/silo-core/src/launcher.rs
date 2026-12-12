@@ -1,13 +1,61 @@
 use crate::browser::BrowserEntry;
+use std::fmt;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Why a browser did not start. The spawn failures hold the program word as
+/// run and the system's own message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LaunchError {
+    /// The arguments saved for the browser have a quote that is never closed,
+    /// so they cannot be split into words. Holds them as saved.
+    UnclosedQuote { arguments: String },
+    /// The command saved for the browser has a quote that is never closed.
+    /// Holds it as saved.
+    UnclosedQuoteInCommand { command: String },
+    /// The program does not exist.
+    NotFound { program: String, message: String },
+    /// The program word names a folder.
+    Folder { program: String, message: String },
+    /// The program is a file with no permission to run at all.
+    NotAllowedToRun { program: String, message: String },
+    /// The program is a file marked runnable that the kernel cannot run: a
+    /// script with no `#!` line, or a program built for another processor.
+    NotAProgram { program: String, message: String },
+    /// Anything else, as a message.
+    Other(String),
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LaunchError::UnclosedQuote { .. } => f.write_str("invalid arguments"),
+            LaunchError::UnclosedQuoteInCommand { .. } => f.write_str("invalid Exec line"),
+            LaunchError::NotFound { message, .. }
+            | LaunchError::Folder { message, .. }
+            | LaunchError::NotAllowedToRun { message, .. }
+            | LaunchError::NotAProgram { message, .. }
+            | LaunchError::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<&str> for LaunchError {
+    fn from(message: &str) -> Self {
+        LaunchError::Other(message.to_string())
+    }
+}
 
 /// The program and arguments that open `url` in the browser, in the order they
 /// are run, with a leading `~` in a word taken as the home folder. Without a
 /// link, the same words with the link left out.
-pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, String> {
-    let parts = shlex::split(&entry.exec).ok_or("invalid Exec line")?;
+pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, LaunchError> {
+    let parts = shlex::split(&entry.exec)
+        .ok_or_else(|| LaunchError::UnclosedQuoteInCommand { command: entry.exec.clone() })?;
     if parts.is_empty() {
-        return Err("empty Exec line".to_string());
+        return Err("empty Exec line".into());
     }
 
     let mut words = vec![expand_home(&parts[0])];
@@ -21,7 +69,8 @@ pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, Str
     }
 
     if let Some(ref args) = entry.profile_args {
-        let parsed = shlex::split(args).ok_or("invalid arguments")?;
+        let parsed = shlex::split(args)
+            .ok_or_else(|| LaunchError::UnclosedQuote { arguments: args.clone() })?;
         words.extend(parsed.iter().map(|word| expand_home(word)));
     }
 
@@ -46,7 +95,7 @@ fn expand_home(word: &str) -> String {
     }
 }
 
-pub fn launch(entry: &BrowserEntry, url: &str) -> Result<(), String> {
+pub fn launch(entry: &BrowserEntry, url: &str) -> Result<(), LaunchError> {
     let words = words(entry, Some(url))?;
     let executable = &words[0];
 
@@ -59,10 +108,90 @@ pub fn launch(entry: &BrowserEntry, url: &str) -> Result<(), String> {
         cmd.process_group(0);
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("failed to launch {executable}: {e}"))?;
+    cmd.spawn().map_err(|e| {
+        let file = find_on_path(executable, &path_folders()).unwrap_or_else(|| PathBuf::from(executable));
+        classify(&e, executable, &file)
+    })?;
 
     Ok(())
+}
+
+/// What a custom browser's failure message says, when it has a message of its
+/// own: the browser's name, the command or arguments as saved, and what to do
+/// about it. `None` for a found browser and for a failure with no message of
+/// its own, which are shown as the error text.
+pub fn failure_text(entry: &BrowserEntry, error: &LaunchError) -> Option<String> {
+    if !entry.desktop_file.starts_with("custom:") {
+        return None;
+    }
+    let name = entry.display_name.as_str();
+    let command = entry.exec.as_str();
+    let correct_command = "Correct its command in Silo's settings.";
+    Some(match error {
+        LaunchError::UnclosedQuote { arguments } => format!(
+            "The arguments for \"{name}\" have a quote that isn't closed, so Silo can't tell where they end: {arguments}\n\nClose the quote in its arguments in Silo's settings."
+        ),
+        LaunchError::UnclosedQuoteInCommand { command } => format!(
+            "The command for \"{name}\" has a quote that isn't closed, so Silo can't tell where it ends: {command}\n\nClose the quote in its command in Silo's settings."
+        ),
+        LaunchError::NotFound { .. } => {
+            format!("Silo can't find the program for \"{name}\": {command}\n\n{correct_command}")
+        }
+        LaunchError::NotAllowedToRun { .. } => format!(
+            "Silo can't start the program for \"{name}\", as the file isn't allowed to run as a program: {command}\n\nAllow it to run as a program in the file's properties."
+        ),
+        LaunchError::Folder { .. } => {
+            format!("The command for \"{name}\" is a folder, not a program: {command}\n\n{correct_command}")
+        }
+        LaunchError::NotAProgram { .. } => format!(
+            "The file for \"{name}\" isn't a program this computer can run: {command}\n\n{correct_command}"
+        ),
+        LaunchError::Other(_) => return None,
+    })
+}
+
+/// Linux's error number for a file the kernel cannot run as a program
+/// (`Exec format error`); `std::io::ErrorKind` has no stable name for it.
+const ENOEXEC: i32 = 8;
+
+/// Says why starting `program` failed with `error`. `file` is what the program
+/// word names on disk: the word itself when it holds a `/`, otherwise the file
+/// found for it on the PATH. A permission failure that is neither a folder
+/// nor a file with no execute bit at all is left as the system's own message,
+/// because none of the specific messages would be true of it.
+pub fn classify(error: &io::Error, program: &str, file: &Path) -> LaunchError {
+    let message = format!("failed to launch {program}: {error}");
+    let program = program.to_string();
+    if error.kind() == io::ErrorKind::NotFound {
+        return LaunchError::NotFound { program, message };
+    }
+    if error.raw_os_error() == Some(ENOEXEC) {
+        return LaunchError::NotAProgram { program, message };
+    }
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        if file.is_dir() {
+            return LaunchError::Folder { program, message };
+        }
+        if file.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 == 0) {
+            return LaunchError::NotAllowedToRun { program, message };
+        }
+    }
+    LaunchError::Other(message)
+}
+
+/// The folders of the PATH, in order.
+pub fn path_folders() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default()
+}
+
+/// The file a program word runs: a word with a `/` is a path, any other is
+/// looked for in `folders`, as a command is run. `None` when a bare word is in
+/// none of them.
+pub fn find_on_path(word: &str, folders: &[PathBuf]) -> Option<PathBuf> {
+    if word.contains('/') {
+        return Some(PathBuf::from(word));
+    }
+    folders.iter().map(|folder| folder.join(word)).find(|candidate| candidate.is_file())
 }
 
 #[cfg(test)]
@@ -116,6 +245,158 @@ mod tests {
         assert!(words(&entry("", None), None).is_err());
         assert!(words(&entry("browser 'unclosed", None), None).is_err());
         assert!(words(&entry("browser", Some("--profile 'unclosed")), None).is_err());
+    }
+
+    #[test]
+    fn arguments_with_an_unclosed_quote_are_returned_as_saved() {
+        let custom = entry("browser", Some("--profile 'unclosed"));
+        assert_eq!(
+            words(&custom, None),
+            Err(LaunchError::UnclosedQuote { arguments: "--profile 'unclosed".into() })
+        );
+        assert_eq!(launch(&custom, "https://x.org/").unwrap_err().to_string(), "invalid arguments");
+    }
+
+    #[test]
+    fn a_program_that_does_not_exist_is_not_found() {
+        let custom = entry("/nonexistent/folder/browser", None);
+        match launch(&custom, "https://x.org/") {
+            Err(LaunchError::NotFound { program, message }) => {
+                assert_eq!(program, "/nonexistent/folder/browser");
+                assert!(message.starts_with("failed to launch /nonexistent/folder/browser: "));
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_command_with_an_unclosed_quote_is_returned_as_saved() {
+        let custom = entry("\"/opt/My 'Apps/b", None);
+        assert_eq!(
+            words(&custom, None),
+            Err(LaunchError::UnclosedQuoteInCommand { command: "\"/opt/My 'Apps/b".into() })
+        );
+        assert_eq!(launch(&custom, "https://x.org/").unwrap_err().to_string(), "invalid Exec line");
+    }
+
+    fn file_with_mode(folder: &Path, name: &str, bytes: &[u8], mode: u32) -> String {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_folder_is_told_as_a_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        for folder in ["/", temp.path().to_str().unwrap()] {
+            match launch(&entry(folder, None), "https://x.org/") {
+                Err(LaunchError::Folder { program, .. }) => assert_eq!(program, folder),
+                other => panic!("expected Folder for {folder}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_without_permission_to_run_is_not_allowed_to_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = file_with_mode(temp.path(), "browser", b"#!/bin/sh\n", 0o644);
+        match launch(&entry(&file, None), "https://x.org/") {
+            Err(LaunchError::NotAllowedToRun { program, .. }) => assert_eq!(program, file),
+            other => panic!("expected NotAllowedToRun, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_runnable_file_that_is_not_a_program_is_not_a_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = file_with_mode(temp.path(), "browser", b"not a program\n", 0o755);
+        match launch(&entry(&file, None), "https://x.org/") {
+            Err(LaunchError::NotAProgram { program, .. }) => assert_eq!(program, file),
+            other => panic!("expected NotAProgram, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_permission_failure_that_is_neither_a_folder_nor_a_file_without_execute_is_other() {
+        let denied = io::Error::from_raw_os_error(13);
+        let temp = tempfile::tempdir().unwrap();
+        // An executable file, for instance on a drive mounted without permission to run programs.
+        let file = file_with_mode(temp.path(), "browser", b"#!/bin/sh\n", 0o755);
+        assert!(matches!(classify(&denied, &file, Path::new(&file)), LaunchError::Other(_)));
+        // A bare word that is on no PATH folder.
+        assert!(matches!(classify(&denied, "nosuchbrowser", Path::new("nosuchbrowser")), LaunchError::Other(_)));
+        // Another error altogether.
+        let other = io::Error::from_raw_os_error(5);
+        assert!(matches!(classify(&other, &file, Path::new(&file)), LaunchError::Other(_)));
+    }
+
+    #[test]
+    fn a_bare_program_word_is_checked_through_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        file_with_mode(temp.path(), "mybrowser", b"#!/bin/sh\n", 0o644);
+        let folders = [temp.path().to_path_buf()];
+        let denied = io::Error::from_raw_os_error(13);
+        let file = find_on_path("mybrowser", &folders).unwrap();
+        assert!(matches!(classify(&denied, "mybrowser", &file), LaunchError::NotAllowedToRun { .. }));
+        assert_eq!(find_on_path("absent", &folders), None);
+        assert_eq!(find_on_path("/a/b", &folders), Some(PathBuf::from("/a/b")));
+    }
+
+    #[test]
+    fn the_old_messages_are_kept_for_the_log() {
+        let message = || "failed to launch /x: boom".to_string();
+        let (program, m) = ("/x".to_string(), message());
+        for error in [
+            LaunchError::NotFound { program: program.clone(), message: m.clone() },
+            LaunchError::Folder { program: program.clone(), message: m.clone() },
+            LaunchError::NotAllowedToRun { program: program.clone(), message: m.clone() },
+            LaunchError::NotAProgram { program, message: m },
+            LaunchError::Other(message()),
+        ] {
+            assert_eq!(error.to_string(), "failed to launch /x: boom");
+        }
+        assert_eq!(LaunchError::UnclosedQuote { arguments: "a".into() }.to_string(), "invalid arguments");
+        assert_eq!(LaunchError::UnclosedQuoteInCommand { command: "a".into() }.to_string(), "invalid Exec line");
+        assert_eq!(words(&entry("", None), None).unwrap_err().to_string(), "empty Exec line");
+    }
+
+    #[test]
+    fn a_custom_browsers_failure_has_a_message_naming_it_and_its_command() {
+        let custom = BrowserEntry { display_name: "Work".into(), ..entry("/opt/My Apps/b", Some("--profile 'x")) };
+        let (program, message) = ("/opt/My Apps/b".to_string(), "m".to_string());
+        let text = |e: LaunchError| failure_text(&custom, &e);
+        assert_eq!(
+            text(LaunchError::UnclosedQuote { arguments: "--profile 'x".into() }).unwrap(),
+            "The arguments for \"Work\" have a quote that isn't closed, so Silo can't tell where they end: --profile 'x\n\nClose the quote in its arguments in Silo's settings."
+        );
+        assert_eq!(
+            text(LaunchError::UnclosedQuoteInCommand { command: "\"/opt/b".into() }).unwrap(),
+            "The command for \"Work\" has a quote that isn't closed, so Silo can't tell where it ends: \"/opt/b\n\nClose the quote in its command in Silo's settings."
+        );
+        assert_eq!(
+            text(LaunchError::NotFound { program: program.clone(), message: message.clone() }).unwrap(),
+            "Silo can't find the program for \"Work\": /opt/My Apps/b\n\nCorrect its command in Silo's settings."
+        );
+        assert_eq!(
+            text(LaunchError::NotAllowedToRun { program: program.clone(), message: message.clone() }).unwrap(),
+            "Silo can't start the program for \"Work\", as the file isn't allowed to run as a program: /opt/My Apps/b\n\nAllow it to run as a program in the file's properties."
+        );
+        assert_eq!(
+            text(LaunchError::Folder { program: program.clone(), message: message.clone() }).unwrap(),
+            "The command for \"Work\" is a folder, not a program: /opt/My Apps/b\n\nCorrect its command in Silo's settings."
+        );
+        assert_eq!(
+            text(LaunchError::NotAProgram { program, message }).unwrap(),
+            "The file for \"Work\" isn't a program this computer can run: /opt/My Apps/b\n\nCorrect its command in Silo's settings."
+        );
+        assert_eq!(text(LaunchError::Other("x".into())), None);
+    }
+
+    #[test]
+    fn a_found_browsers_failure_has_no_message_of_its_own() {
+        let found = BrowserEntry { desktop_file: "firefox.desktop".into(), ..entry("firefox", None) };
+        assert_eq!(failure_text(&found, &LaunchError::NotFound { program: "firefox".into(), message: "m".into() }), None);
     }
 
     #[test]

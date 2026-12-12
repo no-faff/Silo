@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// again, and the custom browser is deleted.
 pub fn fold(config: &mut Config, browsers: &[BrowserEntry]) -> bool {
     let before = config.clone();
-    let path = path_folders();
+    let path = launcher::path_folders();
     let mut index = 0;
 
     while index < config.custom_browsers.len() {
@@ -57,7 +57,7 @@ pub fn fold(config: &mut Config, browsers: &[BrowserEntry]) -> bool {
 /// The name Settings shows for the browser a custom browser would be folded
 /// into, if there is one.
 pub fn already_listed(config: &Config, browsers: &[BrowserEntry], custom: &CustomBrowser) -> Option<String> {
-    let entry = listed_for(custom, browsers, &path_folders())?;
+    let entry = listed_for(custom, browsers, &launcher::path_folders())?;
     shown_names(config, browsers)
         .into_iter()
         .find(|(e, _)| std::ptr::eq(*e, entry))
@@ -106,10 +106,6 @@ fn tidy_override(config: &mut Config, entry: &BrowserEntry, name: &str, others: 
         (None, true) => config.browser_overrides.push(over),
         (None, false) => {}
     }
-}
-
-fn path_folders() -> Vec<PathBuf> {
-    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default()
 }
 
 /// The one browser in `browsers` that `custom` opens exactly as it does.
@@ -209,13 +205,7 @@ fn same_program(ours: &str, theirs: &str, path: &[PathBuf]) -> bool {
 /// The file a program word runs: a word with a `/` is a path, any other is
 /// looked for in `path`, as a command is run.
 fn resolve(word: &str, path: &[PathBuf]) -> Option<PathBuf> {
-    if word.contains('/') {
-        return std::fs::canonicalize(word).ok();
-    }
-    path.iter()
-        .map(|folder| folder.join(word))
-        .find(|candidate| candidate.is_file())
-        .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+    launcher::find_on_path(word, path).and_then(|file| std::fs::canonicalize(file).ok())
 }
 
 /// Whether two folders are the same folder on disk. Both must be there.

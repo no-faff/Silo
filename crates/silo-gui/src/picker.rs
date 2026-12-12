@@ -253,7 +253,7 @@ pub fn show(
             save_window_size(&window_ref);
 
             if let Err(e) = silo_core::launcher::launch(entry, &url_clone) {
-                show_launch_error(&window_ref, &e);
+                show_launch_error(&window_ref, entry, &e);
                 return;
             }
 
@@ -272,7 +272,7 @@ pub fn show(
             save_window_size(&win_for_btn);
 
             if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                show_launch_error(&win_for_btn, &e);
+                show_launch_error(&win_for_btn, &entry, &e);
                 return;
             }
             win_for_btn.close();
@@ -297,7 +297,7 @@ pub fn show(
                 && let Some(app) = gtk::gio::Application::default()
                     .and_then(|a| a.downcast::<adw::Application>().ok())
             {
-                crate::app::show_error_dialog(&app, "Failed to open browser", &e);
+                crate::app::show_launch_failure(&app, &entry, &e);
             }
         });
     }
@@ -326,13 +326,13 @@ pub fn show(
                     };
                     match silo_core::launcher::launch(&entry, &url) {
                         Ok(()) => win.close(),
-                        Err(e) => show_launch_error(&win, &e),
+                        Err(e) => show_launch_error(&win, &entry, &e),
                     }
                 });
                 return;
             }
             if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                show_launch_error(&win_for_btn, &e);
+                show_launch_error(&win_for_btn, &entry, &e);
                 return;
             }
             win_for_btn.close();
@@ -371,7 +371,7 @@ pub fn show(
                 save_window_size(&window_for_keys);
 
                 if let Err(e) = silo_core::launcher::launch(entry, &url_for_keys) {
-                    show_launch_error(&window_for_keys, &e);
+                    show_launch_error(&window_for_keys, entry, &e);
                     return gtk::glib::Propagation::Stop;
                 }
 
@@ -417,13 +417,12 @@ pub fn show(
 }
 
 /// Says the browser did not start, over the picker, which stays open.
-fn show_launch_error(window: &adw::ApplicationWindow, error: &str) {
-    let dialog = adw::AlertDialog::builder()
-        .heading("Failed to open browser")
-        .body(error)
-        .build();
-    dialog.add_responses(&[("close", "Dismiss")]);
-    dialog.present(Some(window));
+fn show_launch_error(
+    window: &adw::ApplicationWindow,
+    entry: &BrowserEntry,
+    error: &silo_core::launcher::LaunchError,
+) {
+    crate::app::launch_failure_dialog(entry, error, || {}).present(Some(window));
 }
 
 fn save_window_size(window: &adw::ApplicationWindow) {

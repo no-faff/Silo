@@ -574,6 +574,27 @@ fn show_custom_browser_dialog(window: &adw::PreferencesWindow, editing: Option<c
     dialog.present(Some(window));
 }
 
+/// Opens Settings on the Browsers page with the edit dialog of the custom
+/// browser saved with this `name`, `command` and `args` open. If no custom
+/// browser is saved exactly so any more, only the page opens.
+pub fn edit_custom_browser(app: &adw::Application, name: &str, command: &str, args: Option<&str>) {
+    let (config, browsers) = crate::app::load_config_and_browsers();
+    let window = match present_open(app) {
+        Some(open) => {
+            open.set_visible_page_name("browsers");
+            open
+        }
+        None => show_on_page(app, &config, &browsers, Some("browsers")),
+    };
+    let found = config
+        .custom_browsers
+        .iter()
+        .find(|c| c.name == name && c.command == command && c.args.as_deref() == args);
+    if let Some(custom) = found {
+        show_custom_browser_dialog(&window, Some(custom.clone()));
+    }
+}
+
 /// Brings the open Settings window forward, if there is one.
 pub fn present_open(app: &adw::Application) -> Option<adw::PreferencesWindow> {
     let open = app
@@ -1281,6 +1302,7 @@ pub fn show_on_page(
     let url_for_open = url_row.clone();
     let browser_for_open = open_browser_row.clone();
     let browsers_for_open = browsers.to_vec();
+    let window_for_open = window.clone();
     open_btn.connect_clicked(move |_| {
         let text = url_for_open.text().to_string();
         if text.is_empty() {
@@ -1291,6 +1313,7 @@ pub fn show_on_page(
         if let Some(entry) = browsers_for_open.get(selected)
             && let Err(e) = silo_core::launcher::launch(entry, &processed.final_url) {
                 eprintln!("silo: {e}");
+                crate::app::launch_failure_dialog(entry, &e, || {}).present(Some(&window_for_open));
             }
     });
 
@@ -1364,6 +1387,7 @@ pub fn show_on_page(
     let url_for_check = url_row.clone();
     let browser_for_check = open_browser_row.clone();
     let browsers_for_check = browsers.to_vec();
+    let window_for_check = window.clone();
     check_btn_row.connect_activated(move |_| {
         let text = url_for_check.text().to_string();
         if text.is_empty() {
@@ -1378,6 +1402,7 @@ pub fn show_on_page(
         if let Some(entry) = browsers_for_check.get(selected)
             && let Err(e) = silo_core::launcher::launch(entry, &report_url) {
                 eprintln!("silo: {e}");
+                crate::app::launch_failure_dialog(entry, &e, || {}).present(Some(&window_for_check));
             }
     });
 
