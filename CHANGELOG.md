@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0
+## 1.3.1
 
 ### Added
 
@@ -24,6 +24,72 @@
   and a custom browser whose deletion was not saved stays in the list.
   Importing a settings file replaces one that cannot be read, and an
   import that cannot be saved says so.
+- Custom browsers are in the same list as the browsers Silo finds. The
+  Browsers page in Settings has one list, titled "Browsers", and a
+  custom browser's row has edit and delete buttons, then the same
+  switch and arrows as the others. A custom browser can be hidden from
+  the picker and moved up and down it, and the picker shows the same
+  order as Settings. One with no saved place comes after the found
+  browsers, in the order it was added. The "Custom browsers" group
+  below the list holds one row, "Add custom browser".
+- Each custom browser can be edited. The edit button opens the Add
+  custom browser dialog filled in, headed "Edit custom browser", with a
+  Save button. Saving changes the browser where it stands in the list,
+  and the rules, the fallback, the place in the picker order and the
+  hidden setting that named it follow the change.
+- The Add and Edit custom browser dialogs show one line under the hint
+  when something needs attention. Add or Save stays greyed out while
+  the line is one of these: "You already have a custom browser called
+  ...", "The command has a quote that isn't closed.", "The arguments
+  have a quote that isn't closed." or `Silo already lists this browser
+  as "..."`. "Silo can't find this program." shows in the warning
+  colour and still allows saving. A command that is an existing file is
+  never taken as having a quote that isn't closed, so a file chosen
+  with Browse whose name holds an apostrophe is accepted.
+- A custom browser that cannot start shows a message that says why: its
+  program cannot be found, is a folder, is a file with no permission to
+  run or is not a program this computer can run, or a quote in its
+  command or arguments is never closed. Any other failure shows the
+  system's own error text. The message has an "Open Settings" button
+  that opens that browser's edit dialog. It shows over the picker and
+  over Settings. For a link that a rule, the browser for links no rule
+  matches or the only browser opens, it appears in a window of its own,
+  and Silo stays open until it is answered. The
+  messages for a malformed link and for no browsers found appear the
+  same way.
+- Deleting a custom browser that rules or the browser for links no rule
+  matches open asks where those links open instead. The dialog says how
+  many rules use it and whether it opens links no rule matches, and
+  offers "Open them in" with "Show the picker" chosen and the browsers
+  the picker shows after it. Cancel changes nothing. Delete points those
+  rules and the fallback at the chosen browser, or with the picker
+  chosen makes the rules "Always show picker" rules, with their
+  patterns kept, and sets the fallback to "Show the picker". A custom
+  browser that nothing uses is deleted at once.
+- Silo replaces a custom browser, such as one made to reach a Firefox
+  profile Silo could not list, with the listed browser that runs the
+  same thing. When Silo loads its settings, a custom browser that
+  starts the same program with the same arguments as exactly one listed
+  browser is replaced by it. The rules and the fallback that opened the
+  custom browser open the listed browser, in the same place. The listed
+  browser takes the custom browser's name unless it has a name chosen
+  in Settings or another browser shows that name. It takes the earlier
+  place in the picker order of the two that were shown, and is hidden
+  only if both were hidden. A profile folder that has moved, such as
+  from `~/.mozilla/firefox` to `~/.config/mozilla/firefox`, is followed
+  once the old folder is gone. A custom browser that differs in any way
+  stays as it is, and the Add custom browser dialog does not add one
+  that would be replaced. Thanks to @flurdy for reporting it. See #18.
+- A custom browser shows the icon of the browser it runs, in the picker
+  and in Settings. One whose command starts with the program and fixed
+  arguments of a browser Silo has found takes that browser's icon:
+  `firefox --new-window` takes Firefox's, and so does a path to the
+  same program through a symbolic link. When several found browsers
+  match, the one whose command is longest wins, and the first found on
+  a tie. A `flatpak run` command takes the icon of the found browser
+  that runs the same Flatpak app. A command that matches no found
+  browser has the generic icon. Thanks to @flurdy for reporting it. See
+  #18.
 
 ### Fixed
 
@@ -46,7 +112,8 @@
 - A rule on a hidden browser or on a browser added by hand shows that
   browser's name in Settings. It had shown "(not found)" or a file
   name. Editing such a rule keeps its browser, where saving had turned
-  it into "Always show picker".
+  it into "Always show picker". Thanks to @flurdy for reporting it.
+  See #18.
 - A rule or the fallback that points at a hidden browser opens it.
   Hiding a browser takes it out of the picker only; the picker had been
   shown instead. The "When no rule matches" row names a hidden
@@ -67,14 +134,25 @@
   deleted, the arrows could move a different one or make Silo quit.
 - The picker stays open on Hyprland and Sway until a browser is chosen
   or it is closed with Esc or the close button. By default both give
-  focus to the window under the mouse, and the picker had closed as soon as the
-  pointer left it. Elsewhere, switching to another window still closes
-  it. Thanks to @ab1nn for reporting it. See #21.
+  focus to the window under the mouse, and the picker had closed as
+  soon as the pointer left it. Elsewhere, switching to another window
+  still closes it. Thanks to @ab1nn for reporting it. See #21.
+- Clicking the gear in the picker, or Open Settings in a message over
+  it, opens Settings on GNOME and KDE. Silo had often crashed, because
+  the picker was closed while GTK was still handling the change of focus
+  to the Settings window.
+- A picker that stays open while Settings is open, on Hyprland, Sway
+  and X11 desktops, shows the browsers as Settings has them. A
+  browser corrected, renamed, hidden, moved, added or deleted in
+  Settings changes in the picker, the highlighted row stays on its
+  browser, and a corrected command is the one that opens the link. If
+  every browser is hidden or deleted the picker closes and Silo says
+  that no browsers were found. The picker had opened a browser with
+  the command it had when it was built.
 - Names and addresses holding an `&` are shown as written: a custom
   browser named "Tom & Jerry", a browser or file name with an `&`, a
   rule's pattern and the real destination of a wrapped link on the Open
-  page. They had
-  shown blank or kept the previous text.
+  page. They had shown blank or kept the previous text.
 - A rule made with "Always" in the picker, or with Add rule in
   Settings, goes ahead of the first earlier rule that matches the same
   links, and stays behind an earlier rule that is more specific. It had
@@ -89,7 +167,8 @@
 - A rule or the fallback on a profile from Firefox's profile manager
   opens it while its folder is there, also when Firefox's list of
   profile groups cannot be read in full, and Settings does not list the
-  rule as stale. It had opened the fallback browser or shown the picker.
+  rule as stale. It had opened the fallback browser or shown the
+  picker.
 - A Flatpak or Snap copy of Chromium, Chrome, Brave or another
   Chromium-based browser lists the profiles in its own folder. It had
   listed the profiles of the copy installed the usual way. A Flatpak
@@ -107,6 +186,42 @@
   it as the default settings, and the next change, in Settings or by
   choosing a browser in the picker, saved the defaults over it and lost
   every rule. An empty settings file is written over like a missing one.
+- A browser that cannot start shows "Failed to open browser" with the
+  error when a rule, the browser for links no rule matches or the only
+  browser opens it, and when the Open button or the Check URL row on
+  the Open page of Settings sends a link to it. Silo had written the
+  error to the terminal and shown nothing.
+- A `~` at the start of a word in a browser's command or arguments is
+  the home folder, as in a shell, so a custom browser typed as
+  `~/Apps/browser.AppImage`, or with `--profile ~/folder`, starts.
+  Arguments with a quote that is never closed show "Failed to open
+  browser" and the link is not opened without them. Silo had passed the
+  `~` on as written, and had opened the link without arguments it could
+  not read.
+- A custom browser whose program is in a folder with a space in its
+  name starts, such as a program chosen with the Browse button from
+  "My Apps". When the whole command is one existing file, Silo runs
+  that file as it stands. The command had been split at the space, so
+  the program never started.
+- A custom browser whose command has the link inside an argument, such
+  as `chromium --app=%u`, is started with the link in that argument.
+  Only an argument that starts with `-` and holds no space, quote or
+  character a shell reads is filled in, so a link is not put into text
+  that a program such as `sh -c` runs. A `%u` that cannot be filled in,
+  as in `sh -c "browser %u"` or `chromium app=%u`, is left as written
+  and the link goes last in the command, as it does for a program whose
+  path holds `%u`. The browser had been passed the text `--app=%u` and
+  no link, and a `%u` anywhere in the command had stopped the link
+  being added.
+- A browser whose desktop entry gives its icon as the path of an image
+  file shows that image in the picker and in Settings, for found and
+  custom browsers alike. It had shown a placeholder icon.
+- Deleting a custom browser deletes only the one saved with that name,
+  command and arguments, and removes its place in the picker order and
+  its hidden setting, so a browser added later under the same name
+  starts shown and last. Deleting had removed every custom browser with
+  that name and command, and had left its place and hidden setting
+  behind.
 
 ### Changed
 
@@ -126,6 +241,17 @@
 - Building Silo needs Rust 1.92, and Silo includes the SQLite library
   to read Firefox's profile groups.
 - Dependencies: serde_json 1.0.154 and url 2.5.9.
+- Code tidied to Rust's clippy lints: the picker takes its link,
+  heading, hint, redirect note, document type and rule pattern as one
+  `Link`, and two tests no longer borrow what is already a reference or
+  spell out a long tuple type.
+- A GitHub Actions workflow builds Silo, runs `cargo test --workspace`
+  and runs `cargo clippy` with warnings as errors on every push and
+  pull request.
+- The launcher's tests that start programs run one at a time. Tests
+  cover the text of each launch failure, the Add dialog's check for a
+  missing program, and the place and icon a listed browser has after it
+  replaces a custom one.
 
 ## 1.2.2
 
