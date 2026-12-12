@@ -1,7 +1,7 @@
 use crate::config::BrowserRef;
 use crate::{desktop, firefox};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BrowserEntry {
     pub desktop_file: String,
     pub display_name: String,
