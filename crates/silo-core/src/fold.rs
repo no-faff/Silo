@@ -161,7 +161,7 @@ fn tidy_override(config: &mut Config, entry: &BrowserEntry, name: &str, others: 
 
 /// The one browser in `browsers` that `custom` opens exactly as it does.
 fn listed_for<'a>(custom: &CustomBrowser, browsers: &'a [BrowserEntry], path: &[PathBuf]) -> Option<&'a BrowserEntry> {
-    let own = crate::browser::custom_entries(&Config { custom_browsers: vec![custom.clone()], ..Config::default() })
+    let own = crate::browser::custom_entries(&Config { custom_browsers: vec![custom.clone()], ..Config::default() }, &[])
         .pop()?;
     let words = launcher::words(&own, None).ok()?;
     let listed: Vec<(&BrowserEntry, Vec<String>)> = browsers
@@ -241,7 +241,7 @@ fn same_launch(
 /// Whether two program words are the same program: the same word, the same file once the
 /// path is searched and links are followed, or a bare command word that is the
 /// file name of the other, which stands for the system's program of that name.
-fn same_program(ours: &str, theirs: &str, path: &[PathBuf]) -> bool {
+pub(crate) fn same_program(ours: &str, theirs: &str, path: &[PathBuf]) -> bool {
     if ours == theirs {
         return true;
     }
@@ -251,6 +251,45 @@ fn same_program(ours: &str, theirs: &str, path: &[PathBuf]) -> bool {
         return true;
     }
     !ours.contains('/') && Path::new(theirs).file_name().is_some_and(|name| name == ours)
+}
+
+/// The icon of the browser in `found` that `custom` starts the same way, if
+/// there is one. That is a browser whose program and fixed arguments, without
+/// its profile and without a link, are the start of the custom browser's own
+/// words; the one with the most words wins, and the first found on a tie. A
+/// `flatpak run` command also takes the icon of a found browser that runs the
+/// same Flatpak app. Anything else has no icon of its own to give.
+pub fn icon_for(custom: &BrowserEntry, found: &[BrowserEntry], path: &[PathBuf]) -> Option<String> {
+    let ours = launcher::words(custom, None).ok()?;
+    let our_app = flatpak_app(&ours);
+    let mut best: Option<(usize, &BrowserEntry)> = None;
+    for entry in found.iter().filter(|e| !e.desktop_file.starts_with("custom:") && !e.icon.is_empty()) {
+        let bare = BrowserEntry { profile_args: None, ..entry.clone() };
+        let Ok(theirs) = launcher::words(&bare, None) else { continue };
+        let leading = !theirs.is_empty()
+            && theirs.len() <= ours.len()
+            && same_program(&ours[0], &theirs[0], path)
+            && ours[1..theirs.len()] == theirs[1..];
+        let same_app = our_app.is_some() && our_app == flatpak_app(&theirs);
+        // a leading match is worth its word count; the same Flatpak app is
+        // worth one, so any leading match is better
+        let score = if leading { theirs.len() + 1 } else if same_app { 1 } else { 0 };
+        if score > 0 && best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, entry));
+        }
+    }
+    best.map(|(_, entry)| entry.icon.clone())
+}
+
+/// The app id in `flatpak run [options] <app id> ...`: the first word that is
+/// not an option and holds a dot, as every app id does, so the value of an
+/// option written as `--branch stable` is not taken for it.
+fn flatpak_app(words: &[String]) -> Option<&str> {
+    let program = Path::new(words.first()?).file_name()?;
+    if program != "flatpak" || words.get(1).map(String::as_str) != Some("run") {
+        return None;
+    }
+    words[2..].iter().map(String::as_str).find(|w| !w.starts_with('-') && w.contains('.'))
 }
 
 /// The file a program word runs: a word with a `/` is a path, any other is
@@ -776,5 +815,99 @@ mod tests {
         assert_eq!(already_listed(&config, &browsers, &same).as_deref(), Some("Fox two"));
         let other = custom("New", "firefox", Some("--profile /nowhere".into()));
         assert_eq!(already_listed(&config, &browsers, &other), None);
+    }
+
+    fn with_icon(mut entry: BrowserEntry, icon: &str) -> BrowserEntry {
+        entry.icon = icon.into();
+        entry
+    }
+
+    fn own(command: &str, args: Option<&str>) -> BrowserEntry {
+        crate::browser::custom_entries(
+            &config_with(vec![custom("Mine", command, args.map(String::from))]),
+            &[],
+        )
+        .pop()
+        .unwrap()
+    }
+
+    fn icon_of(command: &str, args: Option<&str>, found: &[BrowserEntry]) -> Option<String> {
+        icon_for(&own(command, args), found, &launcher::path_folders())
+    }
+
+    #[test]
+    fn a_custom_browser_for_a_found_program_takes_its_icon() {
+        let w = world();
+        let link = w.dir.path().join("link-to-firefox");
+        std::os::unix::fs::symlink(&w.program, &link).unwrap();
+        let found: Vec<_> = firefox(&w).into_iter().map(|e| with_icon(e, "firefox-icon")).collect();
+        assert_eq!(
+            icon_of(&link.to_string_lossy(), Some("--new-window"), &found).as_deref(),
+            Some("firefox-icon")
+        );
+        let entry = crate::browser::custom_entries(
+            &config_with(vec![custom("Mine", &link.to_string_lossy(), None)]),
+            &found,
+        );
+        assert_eq!(entry[0].icon, "firefox-icon");
+    }
+
+    #[test]
+    fn a_bare_command_takes_the_icon_of_the_program_it_names() {
+        let w = world();
+        let found = vec![with_icon(found(FF, "Firefox", &format!("{} %u", w.program.display()), None), "firefox-icon")];
+        assert_eq!(icon_of("firefox", Some("--new-window"), &found).as_deref(), Some("firefox-icon"));
+    }
+
+    #[test]
+    fn the_longest_match_wins_and_a_tie_goes_to_the_first_found() {
+        let w = world();
+        let program = w.program.display().to_string();
+        let found = vec![
+            with_icon(found("a.desktop", "A", &program, None), "plain"),
+            with_icon(found("b.desktop", "B", &format!("{program} --private-window %u"), None), "private"),
+            with_icon(found("c.desktop", "C", &format!("{program} --private-window %u"), None), "private-too"),
+        ];
+        assert_eq!(icon_of(&program, Some("--private-window"), &found).as_deref(), Some("private"));
+        assert_eq!(icon_of(&program, Some("--other"), &found).as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn a_flatpak_custom_takes_the_icon_of_the_same_app_id_only() {
+        let w = world();
+        let found = vec![
+            with_icon(
+                found("org.chromium.Chromium.desktop", "Chromium", "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=chromium org.chromium.Chromium @@u %U @@", None),
+                "chromium-icon",
+            ),
+            with_icon(
+                found("org.mozilla.firefox.desktop", "Firefox", "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=firefox org.mozilla.firefox @@u %u @@", None),
+                "firefox-icon",
+            ),
+        ];
+        assert_eq!(icon_of("flatpak run org.mozilla.firefox", None, &found).as_deref(), Some("firefox-icon"));
+        assert_eq!(icon_of("flatpak run --user org.chromium.Chromium", None, &found).as_deref(), Some("chromium-icon"));
+        assert_eq!(
+            icon_of("flatpak run --branch stable --command firefox org.mozilla.firefox", None, &found).as_deref(),
+            Some("firefox-icon")
+        );
+    }
+
+    #[test]
+    fn flatpak_with_another_app_id_stays_generic() {
+        let w = world();
+        let found = vec![with_icon(
+            found("org.mozilla.firefox.desktop", "Firefox", "/usr/bin/flatpak run --branch=stable org.mozilla.firefox @@u %u @@", None),
+            "firefox-icon",
+        )];
+        assert_eq!(icon_of("flatpak run org.example.Other", None, &found), None);
+        assert_eq!(own("flatpak run org.example.Other", None).icon, "application-x-executable");
+    }
+
+    #[test]
+    fn an_unknown_program_stays_generic() {
+        let w = world();
+        assert_eq!(icon_of("/opt/unknown/browser", None, &firefox(&w)), None);
+        assert_eq!(own("/opt/unknown/browser", None).icon, "application-x-executable");
     }
 }

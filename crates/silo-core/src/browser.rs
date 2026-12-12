@@ -331,7 +331,8 @@ pub fn with_names_and_custom(
     config: &crate::config::Config,
 ) -> Vec<BrowserEntry> {
     apply_names(&mut detected, config);
-    detected.extend(custom_entries(config));
+    let custom = custom_entries(config, &detected);
+    detected.extend(custom);
     detected
 }
 
@@ -379,7 +380,8 @@ pub fn with_config(
     mut entries: Vec<BrowserEntry>,
     config: &crate::config::Config,
 ) -> Vec<BrowserEntry> {
-    entries.extend(custom_entries(config));
+    let custom = custom_entries(config, &entries);
+    entries.extend(custom);
     apply_names(&mut entries, config);
 
     // Remove hidden browsers
@@ -400,20 +402,28 @@ pub fn with_config(
     entries
 }
 
-/// The browsers added by hand in Settings.
-pub fn custom_entries(config: &crate::config::Config) -> Vec<BrowserEntry> {
+/// The browsers added by hand in Settings. One that starts the program of a
+/// browser in `found` the same way wears that browser's icon.
+pub fn custom_entries(config: &crate::config::Config, found: &[BrowserEntry]) -> Vec<BrowserEntry> {
+    let path = crate::launcher::path_folders();
     config
         .custom_browsers
         .iter()
-        .map(|cb| BrowserEntry {
-            desktop_file: format!("custom:{}", cb.name),
-            display_name: cb.name.clone(),
-            icon: "application-x-executable".to_string(),
-            profile_args: cb.args.clone(),
-            exec: cb.command.clone(),
-            old_args: Vec::new(),
-            default_profile: false,
-            partial: false,
+        .map(|cb| {
+            let mut entry = BrowserEntry {
+                desktop_file: format!("custom:{}", cb.name),
+                display_name: cb.name.clone(),
+                icon: "application-x-executable".to_string(),
+                profile_args: cb.args.clone(),
+                exec: cb.command.clone(),
+                old_args: Vec::new(),
+                default_profile: false,
+                partial: false,
+            };
+            if let Some(icon) = crate::fold::icon_for(&entry, found, &path) {
+                entry.icon = icon;
+            }
+            entry
         })
         .collect()
 }

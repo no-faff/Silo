@@ -908,7 +908,8 @@ pub fn show_on_page(
     let all_browsers = {
         let mut b = silo_core::browser::discover();
         silo_core::browser::apply_names(&mut b, config);
-        b.extend(silo_core::browser::custom_entries(config));
+        let custom = silo_core::browser::custom_entries(config, &b);
+        b.extend(custom);
         // Apply same ordering as the picker so the settings list matches
         if !config.browser_order.is_empty() {
             b.sort_by_key(|e| e.order_in(&config.browser_order));
@@ -967,8 +968,7 @@ pub fn show_on_page(
             .subtitle(&subtitle)
             .build();
 
-        let icon = gtk::Image::from_icon_name(&entry.icon);
-        icon.set_pixel_size(24);
+        let icon = crate::app::browser_icon(&entry.icon, 24);
         row.add_prefix(&icon);
 
         // a custom browser has its edit and delete buttons before the switch,

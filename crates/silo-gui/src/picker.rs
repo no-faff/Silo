@@ -174,8 +174,7 @@ pub fn show(
             .activatable(true)
             .build();
 
-        let icon = gtk::Image::from_icon_name(&entry.icon);
-        icon.set_pixel_size(32);
+        let icon = crate::app::browser_icon(&entry.icon, 32);
         row.add_prefix(&icon);
 
         if show_buttons {

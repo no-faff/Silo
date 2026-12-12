@@ -229,6 +229,18 @@ pub fn launch_failure_dialog(
     dialog
 }
 
+/// The image for a browser's icon: a theme icon name, or, when the desktop
+/// entry gives a file path, the image in that file.
+pub fn browser_icon(icon: &str, pixel_size: i32) -> gtk::Image {
+    let image = if icon.starts_with('/') {
+        gtk::Image::from_gicon(&gio::FileIcon::new(&gio::File::for_path(icon)))
+    } else {
+        gtk::Image::from_icon_name(icon)
+    };
+    image.set_pixel_size(pixel_size);
+    image
+}
+
 /// Says a browser did not start, in a window of its own: for a link that a
 /// rule, the fallback or the only browser opens without the picker.
 pub fn show_launch_failure(
