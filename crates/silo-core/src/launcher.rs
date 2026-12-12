@@ -49,8 +49,12 @@ impl From<&str> for LaunchError {
 }
 
 /// The program and arguments that open `url` in the browser, in the order they
-/// are run, with a leading `~` in a word taken as the home folder. Without a
-/// link, the same words with the link left out.
+/// are run, with a leading `~` in a word taken as the home folder. A `%u` or
+/// `%U` that is a whole argument becomes the link, and one inside an argument
+/// (`--app=%u`) is replaced by the link within that argument. The link goes
+/// last when no argument held either, and the program word is never searched.
+/// Without a link, the same words with the link left out; a `%u` inside an
+/// argument is then left as written.
 pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, LaunchError> {
     let whole = entry
         .desktop_file
@@ -67,12 +71,20 @@ pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, Lau
     }
 
     let mut words = vec![expand_home(&parts[0])];
+    let mut link_placed = false;
 
     for part in &parts[1..] {
         match part.as_str() {
-            "%u" | "%U" => words.extend(url.map(String::from)),
+            "%u" | "%U" => {
+                link_placed = true;
+                words.extend(url.map(String::from));
+            }
             "%f" | "%F" | "%i" | "%c" | "%k" => continue,
-            other => words.push(expand_home(other)),
+            other => {
+                let (word, held_link) = fill_link(&expand_home(other), url);
+                link_placed |= held_link;
+                words.push(word);
+            }
         }
     }
 
@@ -82,11 +94,53 @@ pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, Lau
         words.extend(parsed.iter().map(|word| expand_home(word)));
     }
 
-    if !entry.exec.contains("%u") && !entry.exec.contains("%U") {
+    if !link_placed {
         words.extend(url.map(String::from));
     }
 
     Ok(words)
+}
+
+/// `word` with each `%u` and `%U` in it replaced by `url`, and whether it had
+/// one. Only a word that is a flag (it starts with `-`) and holds no space,
+/// quote or character a shell reads is filled in: any other word that holds a
+/// code is returned as written, so a link is never put into text that a
+/// program such as `sh -c` would run. A `%%` is passed over as written, so
+/// `%%u` is not a field code. The link is put in once and is not searched for
+/// field codes. With no link the word comes back as written.
+fn fill_link(word: &str, url: Option<&str>) -> (String, bool) {
+    let fillable = word.starts_with('-')
+        && !word.chars().any(|c| {
+            c.is_whitespace() || "\"'`$\\;&|<>(){}[]*?!#~".contains(c)
+        });
+    let mut out = String::with_capacity(word.len());
+    let mut held_link = false;
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+                out.push_str("%%");
+            }
+            Some('u' | 'U') => {
+                let code = chars.next().unwrap_or('u');
+                held_link = true;
+                match url {
+                    Some(url) if fillable => out.push_str(url),
+                    _ => {
+                        out.push('%');
+                        out.push(code);
+                    }
+                }
+            }
+            _ => out.push('%'),
+        }
+    }
+    (out, held_link)
 }
 
 /// The program a custom browser's command names when the whole command is one
@@ -311,6 +365,83 @@ mod tests {
     fn field_codes_other_than_the_link_are_dropped() {
         let desktop = entry("browser %f %i %c %k", None);
         assert_eq!(words(&desktop, Some("https://x.org/")).unwrap(), ["browser", "https://x.org/"]);
+    }
+
+    #[test]
+    fn a_link_field_code_inside_an_argument_is_replaced_by_the_link() {
+        let url = Some("https://x.org/");
+        let app = entry("chromium --app=%u", None);
+        assert_eq!(words(&app, url).unwrap(), ["chromium", "--app=https://x.org/"]);
+        let app = entry("chromium --app=%U", None);
+        assert_eq!(words(&app, url).unwrap(), ["chromium", "--app=https://x.org/"]);
+    }
+
+    #[test]
+    fn the_link_is_added_last_only_when_no_argument_held_a_link_code() {
+        let url = Some("https://x.org/");
+        let both = entry("b %u --also=%U --last", None);
+        assert_eq!(
+            words(&both, url).unwrap(),
+            ["b", "https://x.org/", "--also=https://x.org/", "--last"]
+        );
+        let none = entry("b --new-window", None);
+        assert_eq!(words(&none, url).unwrap(), ["b", "--new-window", "https://x.org/"]);
+    }
+
+    #[test]
+    fn a_field_code_in_the_program_word_is_never_expanded() {
+        let url = Some("https://x.org/");
+        let custom = entry("/opt/%u/browser --x", None);
+        assert_eq!(words(&custom, url).unwrap(), ["/opt/%u/browser", "--x", "https://x.org/"]);
+    }
+
+    #[test]
+    fn a_program_file_with_a_field_code_in_its_path_still_gets_the_link() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("with%upercent")).unwrap();
+        let file = file_with_mode(&temp.path().join("with%upercent"), "browser", b"#!/bin/sh\n", 0o755);
+        let custom = entry(&file, None);
+        assert_eq!(words(&custom, Some("https://x.org/")).unwrap(), [file, "https://x.org/".to_string()]);
+    }
+
+    #[test]
+    fn an_escaped_percent_is_not_a_field_code_and_the_link_is_still_added() {
+        let custom = entry("b --p=%%u", None);
+        assert_eq!(words(&custom, Some("https://x.org/")).unwrap(), ["b", "--p=%%u", "https://x.org/"]);
+    }
+
+    #[test]
+    fn the_link_is_put_in_once_and_never_searched_for_field_codes() {
+        let custom = entry("b --app=%u", None);
+        assert_eq!(
+            words(&custom, Some("https://x.org/%u")).unwrap(),
+            ["b", "--app=https://x.org/%u"]
+        );
+    }
+
+    #[test]
+    fn a_link_is_never_put_into_text_a_program_would_run() {
+        let url = Some("https://x.org/?a=$(touch x)&b=1");
+        let shell = entry("sh -c \"mybrowser %u\"", None);
+        assert_eq!(words(&shell, url).unwrap(), ["sh", "-c", "mybrowser %u"]);
+        let plain = entry("b app=%u --a=$HOME/%u", None);
+        assert_eq!(words(&plain, url).unwrap(), ["b", "app=%u", "--a=$HOME/%u"]);
+    }
+
+    #[test]
+    fn a_flag_with_a_link_code_after_an_equals_sign_gets_the_link() {
+        let url = Some("https://x.org/?a=1&b=2");
+        assert_eq!(words(&entry("b -app=%u", None), url).unwrap(), ["b", "-app=https://x.org/?a=1&b=2"]);
+        assert_eq!(
+            words(&entry("b --url=%u --x", None), url).unwrap(),
+            ["b", "--url=https://x.org/?a=1&b=2", "--x"]
+        );
+    }
+
+    #[test]
+    fn without_a_link_a_code_inside_an_argument_is_left_as_written() {
+        let custom = entry("b --app=%u %u --x", None);
+        assert_eq!(words(&custom, None).unwrap(), ["b", "--app=%u", "--x"]);
     }
 
     #[test]
