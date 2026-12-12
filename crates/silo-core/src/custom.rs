@@ -48,6 +48,70 @@ pub fn edit(config: &mut Config, old: &CustomBrowser, new: CustomBrowser) -> boo
     true
 }
 
+/// Whether a different custom browser is saved with the same name and
+/// arguments, so that whatever names `custom` names it too.
+fn another_is_saved_as(config: &Config, custom: &CustomBrowser) -> bool {
+    let named = reference(custom);
+    let mut seen = false;
+    for c in &config.custom_browsers {
+        if c == custom && !seen {
+            seen = true;
+        } else if reference(c) == named {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many rules open `custom`, and whether the browser for links no rule
+/// matches is `custom`. The saved order and the hidden setting are not uses:
+/// they go with the browser.
+pub fn uses(config: &Config, custom: &CustomBrowser) -> (usize, bool) {
+    let named = reference(custom);
+    if another_is_saved_as(config, custom) {
+        return (0, false);
+    }
+    let rules = config.rules.iter().filter(|r| r.browser.as_ref() == Some(&named)).count();
+    let fallback = !config.always_ask && config.fallback_browser.as_ref() == Some(&named);
+    (rules, fallback)
+}
+
+/// Deletes `custom`, which must be in the list exactly as given, with its place
+/// in the saved order and its chosen name or hidden setting. Each rule and the
+/// fallback that opened it open `instead`, or with `None` show the picker: a
+/// rule with no browser, and the fallback `Show the picker`. A fallback that
+/// names it while the picker is chosen is cleared. Returns false, and changes
+/// nothing, if `custom` is not in the list.
+pub fn delete(config: &mut Config, custom: &CustomBrowser, instead: Option<BrowserRef>) -> bool {
+    let Some(at) = config.custom_browsers.iter().position(|c| c == custom) else {
+        return false;
+    };
+    let named = reference(custom);
+    // a rule or setting that names it names the other one too, so they stay
+    let also_there = another_is_saved_as(config, custom);
+    config.custom_browsers.remove(at);
+
+    if also_there {
+        return true;
+    }
+    for rule in &mut config.rules {
+        if rule.browser.as_ref() == Some(&named) {
+            rule.browser = instead.clone();
+        }
+    }
+    if config.fallback_browser.as_ref() == Some(&named) {
+        if config.always_ask {
+            config.fallback_browser = None;
+        } else {
+            config.always_ask = instead.is_none();
+            config.fallback_browser = instead;
+        }
+    }
+    config.browser_order.retain(|o| *o != named);
+    config.browser_overrides.retain(|o| !(o.desktop_file == named.desktop_file && o.profile_args == named.args));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +242,126 @@ mod tests {
         assert_eq!(shown(&config), ["brave"]);
         assert_eq!(config.browser_overrides[0].desktop_file, "custom:Boss");
         assert!(config.browser_overrides[0].hidden);
+    }
+
+    fn chosen() -> BrowserRef {
+        BrowserRef { desktop_file: "firefox.desktop".into(), args: None }
+    }
+
+    fn used() -> (Config, CustomBrowser) {
+        let work = custom("Work", "/opt/b/browser", Some("--profile a"));
+        let other = custom("Work", "/opt/b/browser", Some("--profile b"));
+        let config = Config {
+            custom_browsers: vec![other.clone(), work.clone()],
+            rules: vec![rule("a.com", &work), rule("b.com", &other), rule("c.com", &work)],
+            fallback_browser: Some(reference(&work)),
+            browser_order: vec![reference(&other), reference(&work)],
+            browser_overrides: vec![BrowserOverride {
+                desktop_file: "custom:Work".into(),
+                profile_args: Some("--profile a".into()),
+                display_name: None,
+                hidden: true,
+            }],
+            ..Config::default()
+        };
+        (config, work)
+    }
+
+    #[test]
+    fn uses_counts_rules_and_a_fallback_in_use() {
+        let (mut config, work) = used();
+        assert_eq!(uses(&config, &work), (2, true));
+        // a fallback under "always ask" is not in use
+        config.always_ask = true;
+        assert_eq!(uses(&config, &work), (2, false));
+        // other arguments are another browser
+        let elsewhere = custom("Work", "/opt/b/browser", Some("--profile z"));
+        assert_eq!(uses(&config, &elsewhere), (0, false));
+    }
+
+    #[test]
+    fn deleting_points_its_rules_and_the_fallback_at_the_chosen_browser() {
+        let (mut config, work) = used();
+        assert!(delete(&mut config, &work, Some(chosen())));
+        assert_eq!(config.rules[0].browser, Some(chosen()));
+        assert_eq!(config.rules[2].browser, Some(chosen()));
+        assert_eq!(config.fallback_browser, Some(chosen()));
+        assert!(!config.always_ask);
+    }
+
+    #[test]
+    fn deleting_with_the_picker_turns_its_rules_into_picker_rules_and_the_fallback_into_the_picker() {
+        let (mut config, work) = used();
+        assert!(delete(&mut config, &work, None));
+        assert_eq!(config.rules[0].browser, None);
+        assert_eq!(config.rules[2].browser, None);
+        assert_eq!(config.rules.iter().map(|r| r.pattern.as_str()).collect::<Vec<_>>(), ["a.com", "b.com", "c.com"]);
+        assert!(config.always_ask);
+        assert_eq!(config.fallback_browser, None);
+    }
+
+    #[test]
+    fn deleting_removes_its_place_and_hidden_state() {
+        let (mut config, work) = used();
+        assert!(delete(&mut config, &work, None));
+        assert!(config.browser_overrides.is_empty());
+        assert_eq!(config.browser_order.len(), 1);
+        assert_eq!(config.browser_order[0].args.as_deref(), Some("--profile b"));
+    }
+
+    #[test]
+    fn deleting_matches_the_whole_saved_browser() {
+        let (mut config, work) = used();
+        assert!(delete(&mut config, &work, None));
+        assert_eq!(config.custom_browsers.len(), 1);
+        assert_eq!(config.custom_browsers[0].args.as_deref(), Some("--profile b"));
+    }
+
+    #[test]
+    fn a_browser_that_is_not_there_is_not_deleted() {
+        let (mut config, _) = used();
+        let before = config.clone();
+        let absent = custom("Gone", "/x", None);
+        assert!(!delete(&mut config, &absent, None));
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn other_rules_and_browsers_are_left_alone() {
+        let (mut config, work) = used();
+        assert!(delete(&mut config, &work, Some(chosen())));
+        assert_eq!(config.rules[1].browser.as_ref().unwrap().args.as_deref(), Some("--profile b"));
+        assert_eq!(config.rules.len(), 3);
+    }
+
+    #[test]
+    fn a_fallback_that_names_it_under_always_ask_is_cleared() {
+        let (mut config, work) = used();
+        config.always_ask = true;
+        assert!(delete(&mut config, &work, Some(chosen())));
+        assert_eq!(config.fallback_browser, None);
+        assert!(config.always_ask);
+    }
+
+    #[test]
+    fn deleting_one_of_two_browsers_saved_the_same_way_leaves_what_names_them() {
+        let work = custom("Work", "/opt/one", Some("--profile a"));
+        let twin = custom("Work", "/opt/two", Some("--profile a"));
+        let mut config = Config {
+            custom_browsers: vec![work.clone(), twin.clone()],
+            rules: vec![rule("a.com", &work)],
+            fallback_browser: Some(reference(&work)),
+            browser_order: vec![reference(&work)],
+            ..Config::default()
+        };
+        assert_eq!(uses(&config, &work), (0, false));
+        let before = config.clone();
+
+        assert!(delete(&mut config, &work, None));
+
+        assert_eq!(config.custom_browsers, vec![twin]);
+        assert_eq!(config.rules, before.rules);
+        assert_eq!(config.fallback_browser, before.fallback_browser);
+        assert_eq!(config.browser_order, before.browser_order);
     }
 }

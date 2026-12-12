@@ -407,6 +407,90 @@ fn custom_dialog_line(
     program_missing.then(|| ("Silo can't find this program.".to_string(), false))
 }
 
+/// What the dialog that asks before a custom browser is deleted says is using
+/// it: the rules, the browser for links no rule matches, or both.
+fn delete_body(rules: usize, fallback: bool) -> String {
+    let counted = if rules == 1 { "1 rule uses it".to_string() } else { format!("{rules} rules use it") };
+    match (rules, fallback) {
+        (0, _) => "It opens links that no rule matches. Choose where they open instead.".to_string(),
+        (_, true) => format!("{counted}, and it opens links that no rule matches. Choose where those links open instead."),
+        (1, false) => format!("{counted}. Choose where its links open instead."),
+        (_, false) => format!("{counted}. Choose where their links open instead."),
+    }
+}
+
+/// Rebuilds Settings on the Browsers page from what is saved.
+fn show_browsers_page_again(window: &adw::PreferencesWindow) {
+    if let Some(app) = window.application().and_downcast::<adw::Application>() {
+        window.destroy();
+        let config = config::load();
+        let browsers = silo_core::browser::discover_with_config(&config);
+        show_on_page(&app, &config, &browsers, Some("browsers"));
+    }
+}
+
+/// Deletes a custom browser. If nothing opens it, it goes at once. If a rule
+/// or the browser for links no rule matches opens it, a dialog asks where
+/// those links open instead, with the picker as the choice it starts on.
+fn delete_custom_browser(window: &adw::PreferencesWindow, custom: &config::CustomBrowser) {
+    let config = config::load();
+    let (rules, fallback) = silo_core::custom::uses(&config, custom);
+    if rules == 0 && !fallback {
+        let mut config = config;
+        // a browser that was changed or deleted elsewhere in the meantime
+        // saves nothing, and the page shows what is there now
+        if !silo_core::custom::delete(&mut config, custom, None) || crate::app::save_config(&config) {
+            show_browsers_page_again(window);
+        }
+        return;
+    }
+
+    // the browsers the picker shows, in its order, without this one
+    let own = silo_core::custom::reference(custom);
+    let others: Vec<BrowserEntry> = silo_core::browser::with_config(silo_core::browser::discover(), &config)
+        .into_iter()
+        .filter(|b| !(b.desktop_file == own.desktop_file && b.profile_args == own.args))
+        .collect();
+    let mut names = vec!["Show the picker".to_string()];
+    names.extend(others.iter().map(|b| b.display_name.clone()));
+    let choices = gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let combo = adw::ComboRow::builder().title("Open them in").model(&choices).selected(0).build();
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.append(&combo);
+
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Delete \"{}\"?", custom.name))
+        .body(delete_body(rules, fallback))
+        .extra_child(&list)
+        .build();
+    dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    dialog.set_close_response("cancel");
+
+    let window_ref = window.clone();
+    let custom = custom.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response != "delete" {
+            return;
+        }
+        let instead = match combo.selected() {
+            0 => None,
+            n => others.get(n as usize - 1).map(|b| BrowserRef {
+                desktop_file: b.desktop_file.clone(),
+                args: b.profile_args.clone(),
+            }),
+        };
+        let mut config = config::load();
+        if !silo_core::custom::delete(&mut config, &custom, instead) || crate::app::save_config(&config) {
+            show_browsers_page_again(&window_ref);
+        }
+    });
+    dialog.present(Some(window));
+}
+
 /// The dialog that adds a custom browser, or with `editing` changes that one.
 fn show_custom_browser_dialog(window: &adw::PreferencesWindow, editing: Option<config::CustomBrowser>) {
     let name_row = adw::EntryRow::builder()
@@ -909,14 +993,9 @@ pub fn show_on_page(
                 .valign(gtk::Align::Center)
                 .css_classes(["flat"])
                 .build();
-            let group_for_del = detected_group.clone();
-            let row_ref = row.clone();
+            let window_for_del = window.clone();
             delete_btn.connect_clicked(move |_| {
-                let mut config = config::load();
-                config.custom_browsers.retain(|c| *c != cb);
-                if crate::app::save_config(&config) {
-                    group_for_del.remove(&row_ref);
-                }
+                delete_custom_browser(&window_for_del, &cb);
             });
             row.add_suffix(&delete_btn);
         }
@@ -1704,7 +1783,7 @@ fn when_done<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::custom_dialog_line;
+    use super::{custom_dialog_line, delete_body};
     use silo_core::launcher::LaunchError;
 
     const COMMAND: fn() -> LaunchError = || LaunchError::UnclosedQuoteInCommand { command: "\"b".into() };
@@ -1756,5 +1835,20 @@ mod tests {
         assert_eq!(all(false, Err(ARGS()), Some("F")).unwrap().0, "The arguments have a quote that isn't closed.");
         assert_eq!(all(false, Ok(()), Some("F")).unwrap().0, "Silo already lists this browser as \"F\".");
         assert_eq!(all(false, Ok(()), None).unwrap().0, "Silo can't find this program.");
+    }
+
+    #[test]
+    fn the_delete_dialog_says_what_uses_the_browser() {
+        assert_eq!(
+            delete_body(3, true),
+            "3 rules use it, and it opens links that no rule matches. Choose where those links open instead."
+        );
+        assert_eq!(
+            delete_body(1, true),
+            "1 rule uses it, and it opens links that no rule matches. Choose where those links open instead."
+        );
+        assert_eq!(delete_body(3, false), "3 rules use it. Choose where their links open instead.");
+        assert_eq!(delete_body(1, false), "1 rule uses it. Choose where its links open instead.");
+        assert_eq!(delete_body(0, true), "It opens links that no rule matches. Choose where they open instead.");
     }
 }
