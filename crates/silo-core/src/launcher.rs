@@ -332,6 +332,7 @@ mod tests {
 
     #[test]
     fn a_program_that_does_not_exist_is_not_found() {
+        let _one = one_start_at_a_time();
         let custom = entry("/nonexistent/folder/browser", None);
         match launch(&custom, "https://x.org/") {
             Err(LaunchError::NotFound { program, message }) => {
@@ -352,6 +353,15 @@ mod tests {
         assert_eq!(launch(&custom, "https://x.org/").unwrap_err().to_string(), "invalid Exec line");
     }
 
+    /// A program written and started by one test can be held open by a process
+    /// another test starts at the same moment, which fails the start with
+    /// "Text file busy". Tests that start programs take this first.
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_start_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        STARTING.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn file_with_mode(folder: &Path, name: &str, bytes: &[u8], mode: u32) -> String {
         let path = folder.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -361,6 +371,7 @@ mod tests {
 
     #[test]
     fn a_script_whose_interpreter_is_missing_is_not_called_a_missing_program() {
+        let _one = one_start_at_a_time();
         let temp = tempfile::tempdir().unwrap();
         let file = file_with_mode(temp.path(), "browser", b"#!/nonexistent/interpreter\n", 0o755);
         assert!(matches!(launch(&entry(&file, None), "https://x.org/"), Err(LaunchError::Other(_))));
@@ -368,6 +379,7 @@ mod tests {
 
     #[test]
     fn a_folder_is_told_as_a_folder() {
+        let _one = one_start_at_a_time();
         let temp = tempfile::tempdir().unwrap();
         for folder in ["/", temp.path().to_str().unwrap()] {
             match launch(&entry(folder, None), "https://x.org/") {
@@ -379,6 +391,7 @@ mod tests {
 
     #[test]
     fn a_file_without_permission_to_run_is_not_allowed_to_run() {
+        let _one = one_start_at_a_time();
         let temp = tempfile::tempdir().unwrap();
         let file = file_with_mode(temp.path(), "browser", b"#!/bin/sh\n", 0o644);
         match launch(&entry(&file, None), "https://x.org/") {
@@ -389,6 +402,7 @@ mod tests {
 
     #[test]
     fn a_runnable_file_that_is_not_a_program_is_not_a_program() {
+        let _one = one_start_at_a_time();
         let temp = tempfile::tempdir().unwrap();
         let file = file_with_mode(temp.path(), "browser", b"not a program\n", 0o755);
         match launch(&entry(&file, None), "https://x.org/") {
