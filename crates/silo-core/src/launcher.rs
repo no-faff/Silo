@@ -52,9 +52,10 @@ impl From<&str> for LaunchError {
 /// are run, with a leading `~` in a word taken as the home folder. A `%u` or
 /// `%U` that is a whole argument becomes the link, and one inside an argument
 /// (`--app=%u`) is replaced by the link within that argument. The link goes
-/// last when no argument held either, and the program word is never searched.
-/// Without a link, the same words with the link left out; a `%u` inside an
-/// argument is then left as written.
+/// last when no argument took it, and the program word is never searched. An
+/// argument that is not a flag, or holds a space, quote or shell character, is
+/// left as written. Without a link, the same words with the link left out; a
+/// `%u` inside an argument is then left as written.
 pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, LaunchError> {
     let whole = entry
         .desktop_file
@@ -101,8 +102,8 @@ pub fn words(entry: &BrowserEntry, url: Option<&str>) -> Result<Vec<String>, Lau
     Ok(words)
 }
 
-/// `word` with each `%u` and `%U` in it replaced by `url`, and whether it had
-/// one. Only a word that is a flag (it starts with `-`) and holds no space,
+/// `word` with each `%u` and `%U` in it replaced by `url`, and whether the link
+/// was put in. Only a word that is a flag (it starts with `-`) and holds no space,
 /// quote or character a shell reads is filled in: any other word that holds a
 /// code is returned as written, so a link is never put into text that a
 /// program such as `sh -c` would run. A `%%` is passed over as written, so
@@ -128,9 +129,11 @@ fn fill_link(word: &str, url: Option<&str>) -> (String, bool) {
             }
             Some('u' | 'U') => {
                 let code = chars.next().unwrap_or('u');
-                held_link = true;
                 match url {
-                    Some(url) if fillable => out.push_str(url),
+                    Some(url) if fillable => {
+                        held_link = true;
+                        out.push_str(url);
+                    }
                     _ => {
                         out.push('%');
                         out.push(code);
@@ -423,9 +426,10 @@ mod tests {
     fn a_link_is_never_put_into_text_a_program_would_run() {
         let url = Some("https://x.org/?a=$(touch x)&b=1");
         let shell = entry("sh -c \"mybrowser %u\"", None);
-        assert_eq!(words(&shell, url).unwrap(), ["sh", "-c", "mybrowser %u"]);
+        let link = "https://x.org/?a=$(touch x)&b=1";
+        assert_eq!(words(&shell, url).unwrap(), ["sh", "-c", "mybrowser %u", link]);
         let plain = entry("b app=%u --a=$HOME/%u", None);
-        assert_eq!(words(&plain, url).unwrap(), ["b", "app=%u", "--a=$HOME/%u"]);
+        assert_eq!(words(&plain, url).unwrap(), ["b", "app=%u", "--a=$HOME/%u", link]);
     }
 
     #[test]
