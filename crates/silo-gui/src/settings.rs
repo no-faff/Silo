@@ -375,7 +375,8 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     dialog.present(Some(&rules.window));
 }
 
-fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
+/// The dialog that adds a custom browser, or with `editing` changes that one.
+fn show_custom_browser_dialog(window: &adw::PreferencesWindow, editing: Option<config::CustomBrowser>) {
     let name_row = adw::EntryRow::builder()
         .title("Name")
         .activates_default(true)
@@ -432,6 +433,11 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         .title("Arguments (optional)")
         .activates_default(true)
         .build();
+    if let Some(custom) = &editing {
+        name_row.set_text(&custom.name);
+        command_row.set_text(&custom.command);
+        args_row.set_text(custom.args.as_deref().unwrap_or(""));
+    }
 
     let hint = gtk::Label::builder()
         .label("Full path to the browser, e.g. /usr/bin/qutebrowser or ~/Apps/browser.AppImage")
@@ -463,18 +469,24 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         .build();
     outer.append(&already_listed);
 
+    let (heading, button) = if editing.is_some() {
+        ("Edit custom browser", "Save")
+    } else {
+        ("Add custom browser", "Add")
+    };
     let dialog = adw::AlertDialog::builder()
-        .heading("Add custom browser")
+        .heading(heading)
         .body("For browsers not detected automatically, such as AppImages or portable builds.")
         .extra_child(&outer)
         .build();
-    dialog.add_responses(&[("cancel", "Cancel"), ("add", "Add")]);
+    dialog.add_responses(&[("cancel", "Cancel"), ("add", button)]);
     dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("add"));
     // Enter in a field presses Add, so Add waits for a name and a command
     dialog.set_response_enabled("add", false);
-    // Add waits for a name and a command, and refuses a browser that Silo
-    // would fold into one it already lists.
+    // Add waits for a name and a command, and refuses a name another custom
+    // browser has and a browser that Silo would fold into one it already
+    // lists.
     let config_now = config::load();
     let detected = silo_core::browser::discover();
     let update_add = {
@@ -483,6 +495,7 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         let command_row = command_row.clone();
         let args_row = args_row.clone();
         let already_listed = already_listed.clone();
+        let editing = editing.clone();
         move |_: &adw::EntryRow| {
             let name = name_row.text().trim().to_string();
             let command = command_row.text().trim().to_string();
@@ -494,14 +507,21 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
                     args: (!args.is_empty()).then_some(args),
                 })
                 .and_then(|custom| silo_core::fold::already_listed(&config_now, &detected, &custom));
-            already_listed.set_visible(listed_as.is_some());
-            if let Some(shown) = &listed_as {
-                already_listed.set_label(&format!("Silo already lists this browser as \"{shown}\"."));
+            let name_taken = silo_core::custom::name_taken(&config_now, &name, editing.as_ref());
+            let refusal = if name_taken {
+                Some(format!("You already have a custom browser called \"{name}\"."))
+            } else {
+                listed_as.map(|shown| format!("Silo already lists this browser as \"{shown}\"."))
+            };
+            already_listed.set_visible(refusal.is_some());
+            if let Some(refusal) = &refusal {
+                already_listed.set_label(refusal);
             }
             let filled = !name.is_empty() && !command.is_empty();
-            dialog.set_response_enabled("add", filled && listed_as.is_none());
+            dialog.set_response_enabled("add", filled && refusal.is_none());
         }
     };
+    update_add(&args_row);
     name_row.connect_changed(update_add.clone());
     command_row.connect_changed(update_add.clone());
     args_row.connect_changed(update_add);
@@ -510,6 +530,7 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
     let command_ref = command_row.clone();
     let args_ref = args_row.clone();
     let window_ref = window.clone();
+    let editing_ref = editing.clone();
 
     dialog.connect_response(None, move |_, response| {
         if response == "cancel" {
@@ -526,14 +547,19 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         let args = if args_text.is_empty() { None } else { Some(args_text) };
 
         let mut config = config::load();
-        config.custom_browsers.push(config::CustomBrowser {
-            name,
-            command,
-            args,
-        });
+        let custom = config::CustomBrowser { name, command, args };
+        // an edit of a browser that was deleted or renamed elsewhere in the
+        // meantime saves nothing, and the page below shows what is there now
+        let changed = match &editing_ref {
+            Some(old) => silo_core::custom::edit(&mut config, old, custom),
+            None => {
+                config.custom_browsers.push(custom);
+                true
+            }
+        };
 
         // a refused save keeps the window, so the message stays on screen
-        if !crate::app::save_config(&config) {
+        if changed && !crate::app::save_config(&config) {
             return;
         }
 
@@ -909,7 +935,7 @@ pub fn show_on_page(
 
     let window_for_custom = window.clone();
     add_custom_btn.connect_clicked(move |_| {
-        show_add_custom_browser_dialog(&window_for_custom);
+        show_custom_browser_dialog(&window_for_custom, None);
     });
     custom_group.set_header_suffix(Some(&add_custom_btn));
 
@@ -943,6 +969,19 @@ pub fn show_on_page(
             }
         });
 
+        let edit_btn = gtk::Button::builder()
+            .icon_name("document-edit-symbolic")
+            .tooltip_text("Edit custom browser")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        let window_for_edit = window.clone();
+        let custom_for_edit = cb.clone();
+        edit_btn.connect_clicked(move |_| {
+            show_custom_browser_dialog(&window_for_edit, Some(custom_for_edit.clone()));
+        });
+
+        row.add_suffix(&edit_btn);
         row.add_suffix(&delete_btn);
         custom_group.add(&row);
     }
