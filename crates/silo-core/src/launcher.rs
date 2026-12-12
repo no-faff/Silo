@@ -594,6 +594,25 @@ mod tests {
     }
 
     #[test]
+    fn each_failure_classify_names_keeps_the_system_message_in_the_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = file_with_mode(temp.path(), "plain", b"#!/bin/sh\n", 0o644);
+        let cases = [
+            (io::Error::from(io::ErrorKind::NotFound), "/nowhere/b".to_string(), None),
+            (io::Error::from(io::ErrorKind::PermissionDenied), "/".to_string(), Some(PathBuf::from("/"))),
+            (io::Error::from(io::ErrorKind::PermissionDenied), plain.clone(), Some(PathBuf::from(&plain))),
+            (io::Error::from_raw_os_error(ENOEXEC), "/x/b".to_string(), None),
+            (io::Error::from(io::ErrorKind::PermissionDenied), "/x/b".to_string(), None),
+        ];
+        let kinds = ["NotFound", "Folder", "NotAllowedToRun", "NotAProgram", "Other"];
+        for ((error, program, file), kind) in cases.into_iter().zip(kinds) {
+            let classified = classify(&error, &program, file.as_deref());
+            assert!(format!("{classified:?}").starts_with(kind), "{kind}: {classified:?}");
+            assert_eq!(classified.to_string(), format!("failed to launch {program}: {error}"));
+        }
+    }
+
+    #[test]
     fn a_custom_browsers_failure_has_a_message_naming_it_and_its_command() {
         let custom = BrowserEntry { display_name: "Work".into(), ..entry("/opt/My Apps/b", Some("--profile 'x")) };
         let (program, message) = ("/opt/My Apps/b".to_string(), "m".to_string());
@@ -678,6 +697,7 @@ mod tests {
 
     #[test]
     fn the_dialog_check_does_not_report_what_it_cannot_split_or_an_empty_command() {
+        assert!(program_is_missing("/nonexistent/b", &[]));
         assert!(!program_is_missing("\"/nonexistent/b", &[]));
         assert!(!program_is_missing("", &[]));
     }

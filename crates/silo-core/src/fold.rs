@@ -467,8 +467,6 @@ mod tests {
             ("listed first and shown", vec![l.clone(), o.clone(), c.clone()], false, false, vec![l.clone(), o.clone()]),
             ("custom first but hidden", vec![c.clone(), o.clone(), l.clone()], true, false, vec![o.clone(), l.clone()]),
             ("only the custom has a place", vec![o.clone(), c.clone()], false, false, vec![o.clone(), l.clone()]),
-            ("only the listed has a place", vec![o.clone(), l.clone()], false, false, vec![o.clone(), l.clone()]),
-            ("neither has a place", vec![o.clone()], false, false, vec![o.clone()]),
             ("both hidden keeps the listed place", vec![c.clone(), o.clone(), l.clone()], true, true, vec![o.clone(), l.clone()]),
             ("both hidden, only the custom has a place", vec![o.clone(), c.clone()], true, true, vec![o.clone(), l.clone()]),
         ];
@@ -485,6 +483,20 @@ mod tests {
             assert!(fold(&mut config, &firefox(&w)));
 
             assert_eq!(config.browser_order, expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn folding_makes_no_place_for_a_browser_that_had_none() {
+        let w = world();
+        let (l, o) = (fox2_ref(&w), other_ref());
+        for (what, order) in [("only the listed has a place", vec![o.clone(), l.clone()]), ("neither has a place", vec![o.clone()])] {
+            let mut config = work_config(&w);
+            config.browser_order = order.clone();
+
+            assert!(fold(&mut config, &firefox(&w)));
+
+            assert_eq!(config.browser_order, order, "{what}");
         }
     }
 
@@ -874,7 +886,6 @@ mod tests {
 
     #[test]
     fn a_flatpak_custom_takes_the_icon_of_the_same_app_id_only() {
-        let w = world();
         let found = vec![
             with_icon(
                 found("org.chromium.Chromium.desktop", "Chromium", "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=chromium org.chromium.Chromium @@u %U @@", None),
@@ -895,7 +906,6 @@ mod tests {
 
     #[test]
     fn flatpak_with_another_app_id_stays_generic() {
-        let w = world();
         let found = vec![with_icon(
             found("org.mozilla.firefox.desktop", "Firefox", "/usr/bin/flatpak run --branch=stable org.mozilla.firefox @@u %u @@", None),
             "firefox-icon",
@@ -905,9 +915,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_program_stays_generic() {
+    fn only_a_program_that_is_listed_takes_a_listed_icon() {
         let w = world();
-        assert_eq!(icon_of("/opt/unknown/browser", None, &firefox(&w)), None);
+        let listed: Vec<_> = firefox(&w).into_iter().map(|e| with_icon(e, "firefox-icon")).collect();
+        let program = w.program.to_string_lossy().into_owned();
+        assert_eq!(icon_of(&program, None, &listed).as_deref(), Some("firefox-icon"));
+        assert_eq!(icon_of("/opt/unknown/browser", None, &listed), None);
         assert_eq!(own("/opt/unknown/browser", None).icon, "application-x-executable");
     }
 }
