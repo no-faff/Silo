@@ -824,6 +824,7 @@ pub fn show_on_page(
     let all_browsers = {
         let mut b = silo_core::browser::discover();
         silo_core::browser::apply_names(&mut b, config);
+        b.extend(silo_core::browser::custom_entries(config));
         // Apply same ordering as the picker so the settings list matches
         if !config.browser_order.is_empty() {
             b.sort_by_key(|e| e.order_in(&config.browser_order));
@@ -832,8 +833,8 @@ pub fn show_on_page(
     };
 
     let detected_group = adw::PreferencesGroup::builder()
-        .title("Detected browsers")
-        .description("Browsers and profiles found on your system. Hide any you do not use. Reorder with the arrow buttons.")
+        .title("Browsers")
+        .description("Browsers and profiles found on your system, and any you added. Hide any you do not use. Reorder with the arrow buttons.")
         .build();
 
     let refresh_btn = gtk::Button::builder()
@@ -860,15 +861,65 @@ pub fn show_on_page(
             .iter()
             .any(|o| o.hidden && entry.answers_to(&o.desktop_file, o.profile_args.as_deref()));
 
+        let custom = config
+            .custom_browsers
+            .iter()
+            .find(|c| {
+                entry.desktop_file == format!("custom:{}", c.name)
+                    && entry.exec == c.command
+                    && entry.profile_args == c.args
+            })
+            .cloned();
+        let subtitle = match &custom {
+            Some(cb) => match &cb.args {
+                Some(args) => format!("{} {}", cb.command, args),
+                None => cb.command.clone(),
+            },
+            None => entry.desktop_file.clone(),
+        };
         let row = adw::ActionRow::builder()
             .use_markup(false)
             .title(&entry.display_name)
-            .subtitle(&entry.desktop_file)
+            .subtitle(&subtitle)
             .build();
 
         let icon = gtk::Image::from_icon_name(&entry.icon);
         icon.set_pixel_size(24);
         row.add_prefix(&icon);
+
+        // a custom browser has its edit and delete buttons before the switch,
+        // so every row's switch and arrows line up
+        if let Some(cb) = custom {
+            let edit_btn = gtk::Button::builder()
+                .icon_name("document-edit-symbolic")
+                .tooltip_text("Edit custom browser")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let window_for_edit = window.clone();
+            let custom_for_edit = cb.clone();
+            edit_btn.connect_clicked(move |_| {
+                show_custom_browser_dialog(&window_for_edit, Some(custom_for_edit.clone()));
+            });
+            row.add_suffix(&edit_btn);
+
+            let delete_btn = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Delete custom browser")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let group_for_del = detected_group.clone();
+            let row_ref = row.clone();
+            delete_btn.connect_clicked(move |_| {
+                let mut config = config::load();
+                config.custom_browsers.retain(|c| *c != cb);
+                if crate::app::save_config(&config) {
+                    group_for_del.remove(&row_ref);
+                }
+            });
+            row.add_suffix(&delete_btn);
+        }
 
         // Hide/show toggle
         let toggle = gtk::Switch::builder()
@@ -984,72 +1035,16 @@ pub fn show_on_page(
         .description("Add browsers that were not detected automatically.")
         .build();
 
-    let add_custom_btn = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("Add custom browser")
-        .css_classes(["flat"])
-        .valign(gtk::Align::Center)
+    let add_row = adw::ActionRow::builder()
+        .title("Add custom browser")
+        .activatable(true)
         .build();
-
+    add_row.add_prefix(&gtk::Image::from_icon_name("list-add-symbolic"));
     let window_for_custom = window.clone();
-    add_custom_btn.connect_clicked(move |_| {
+    add_row.connect_activated(move |_| {
         show_custom_browser_dialog(&window_for_custom, None);
     });
-    custom_group.set_header_suffix(Some(&add_custom_btn));
-
-    for cb in &config.custom_browsers {
-        let subtitle = match &cb.args {
-            Some(args) => format!("{} {}", cb.command, args),
-            None => cb.command.clone(),
-        };
-
-        let row = adw::ActionRow::builder()
-            .use_markup(false)
-            .title(&cb.name)
-            .subtitle(&subtitle)
-            .build();
-
-        let delete_btn = gtk::Button::builder()
-            .icon_name("user-trash-symbolic")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
-
-        let group_for_del = custom_group.clone();
-        let row_ref = row.clone();
-        let name_for_del = cb.name.clone();
-        let cmd_for_del = cb.command.clone();
-        delete_btn.connect_clicked(move |_| {
-            let mut config = config::load();
-            config.custom_browsers.retain(|cb| !(cb.name == name_for_del && cb.command == cmd_for_del));
-            if crate::app::save_config(&config) {
-                group_for_del.remove(&row_ref);
-            }
-        });
-
-        let edit_btn = gtk::Button::builder()
-            .icon_name("document-edit-symbolic")
-            .tooltip_text("Edit custom browser")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
-        let window_for_edit = window.clone();
-        let custom_for_edit = cb.clone();
-        edit_btn.connect_clicked(move |_| {
-            show_custom_browser_dialog(&window_for_edit, Some(custom_for_edit.clone()));
-        });
-
-        row.add_suffix(&edit_btn);
-        row.add_suffix(&delete_btn);
-        custom_group.add(&row);
-    }
-
-    if config.custom_browsers.is_empty() {
-        let empty_row = adw::ActionRow::builder()
-            .title("No custom browsers")
-            .build();
-        custom_group.add(&empty_row);
-    }
+    custom_group.add(&add_row);
 
     browsers_page.add(&custom_group);
 

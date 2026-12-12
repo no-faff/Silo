@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 /// same arguments as one listed browser (see `same_launch`), and only that
 /// one. The rules and fallback that named it name the listed browser, the
 /// custom browser's name becomes the listed browser's chosen name unless it
-/// has one or another browser shows that name, a hidden browser is shown
-/// again, and the custom browser is deleted.
+/// has one or another browser shows that name, and the custom browser is
+/// deleted. The listed browser is hidden only if the custom browser was hidden
+/// too, and takes the earlier place in the picker order of those that were
+/// shown, so it is in the picker if either was and where it could first be
+/// clicked. Every order entry and setting for the custom browser goes.
 pub fn fold(config: &mut Config, browsers: &[BrowserEntry]) -> bool {
     let before = config.clone();
     let path = launcher::path_folders();
@@ -30,6 +33,14 @@ pub fn fold(config: &mut Config, browsers: &[BrowserEntry]) -> bool {
 
         let old = BrowserRef { desktop_file: format!("custom:{}", custom.name), args: custom.args.clone() };
         let new = BrowserRef { desktop_file: entry.desktop_file.clone(), args: entry.profile_args.clone() };
+        let custom_hidden = config
+            .browser_overrides
+            .iter()
+            .any(|o| o.hidden && o.desktop_file == old.desktop_file && o.profile_args == old.args);
+        let listed_hidden = config
+            .browser_overrides
+            .iter()
+            .any(|o| o.hidden && entry.answers_to(&o.desktop_file, o.profile_args.as_deref()));
         let saved = config
             .rules
             .iter_mut()
@@ -48,7 +59,11 @@ pub fn fold(config: &mut Config, browsers: &[BrowserEntry]) -> bool {
             .map(|(_, name)| name)
             .chain(config.custom_browsers.iter().map(|c| c.name.clone()))
             .collect();
-        tidy_override(config, entry, &custom.name, &others);
+        config
+            .browser_overrides
+            .retain(|o| !(o.desktop_file == old.desktop_file && o.profile_args == old.args));
+        carry_order(config, &old, entry, &new, custom_hidden, listed_hidden);
+        tidy_override(config, entry, &custom.name, &others, custom_hidden);
     }
 
     *config != before
@@ -79,9 +94,44 @@ fn shown_names<'a>(config: &Config, browsers: &'a [BrowserEntry]) -> Vec<(&'a Br
         .collect()
 }
 
-/// Shows the browser again if it was hidden, and gives it the custom
-/// browser's name if it has no chosen name and no other browser shows it.
-fn tidy_override(config: &mut Config, entry: &BrowserEntry, name: &str, others: &[String]) {
+/// Puts the listed browser in the place in the picker order that the custom
+/// browser or the listed browser held, whichever was shown and earlier. If
+/// both were hidden it keeps its own place, or the custom browser's if it has
+/// none. Every order entry for the custom browser is removed.
+fn carry_order(
+    config: &mut Config,
+    old: &BrowserRef,
+    entry: &BrowserEntry,
+    new: &BrowserRef,
+    custom_hidden: bool,
+    listed_hidden: bool,
+) {
+    let order = &mut config.browser_order;
+    let at_custom = order.iter().position(|o| o == old);
+    let at_listed = order.iter().position(|o| entry.answers_to(&o.desktop_file, o.args.as_deref()));
+    // Some(true) is the custom browser's place, Some(false) the listed one's
+    let place = match ((!custom_hidden).then_some(at_custom).flatten(), (!listed_hidden).then_some(at_listed).flatten()) {
+        (Some(c), Some(l)) => Some((c < l, c.min(l))),
+        (Some(c), None) => Some((true, c)),
+        (None, Some(l)) => Some((false, l)),
+        (None, None) if custom_hidden && listed_hidden => {
+            at_listed.map(|l| (false, l)).or(at_custom.map(|c| (true, c)))
+        }
+        (None, None) => None,
+    };
+    if let Some((true, c)) = place {
+        order[c] = new.clone();
+        if let Some(l) = at_listed.filter(|l| *l != c) {
+            order.remove(l);
+        }
+    }
+    order.retain(|o| o != old);
+}
+
+/// Hides the listed browser only if the custom browser was hidden as well, and
+/// gives it the custom browser's name if it has no chosen name and no other
+/// browser shows it.
+fn tidy_override(config: &mut Config, entry: &BrowserEntry, name: &str, others: &[String], custom_hidden: bool) {
     let at = config
         .browser_overrides
         .iter()
@@ -93,12 +143,13 @@ fn tidy_override(config: &mut Config, entry: &BrowserEntry, name: &str, others: 
         hidden: false,
     });
 
-    over.hidden = false;
+    over.hidden = over.hidden && custom_hidden;
     if over.display_name.is_none() && name != entry.display_name && !others.iter().any(|n| n == name) {
         over.display_name = Some(name.to_string());
     }
 
-    match (at, over.display_name.is_some()) {
+    let keep = over.display_name.is_some() || over.hidden;
+    match (at, keep) {
         (Some(i), true) => config.browser_overrides[i] = over,
         (Some(i), false) => {
             config.browser_overrides.remove(i);
@@ -332,16 +383,120 @@ mod tests {
         assert!(config.custom_browsers.is_empty());
     }
 
+    fn hide(desktop: &str, args: Option<String>) -> BrowserOverride {
+        BrowserOverride { desktop_file: desktop.into(), profile_args: args, display_name: None, hidden: true }
+    }
+
+    fn custom_ref(w: &World) -> BrowserRef {
+        BrowserRef { desktop_file: "custom:Work".into(), args: Some(quoted(&w.fox2)) }
+    }
+
+    fn work_config(w: &World) -> Config {
+        config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))])
+    }
+
+    fn other_ref() -> BrowserRef {
+        BrowserRef { desktop_file: "brave-browser.desktop".into(), args: None }
+    }
+
     #[test]
-    fn a_hidden_profile_is_shown_again() {
+    fn the_listed_browser_is_hidden_only_when_both_were() {
         let w = world();
-        let mut config = config_with(vec![custom("Work", &w.program.to_string_lossy(), Some(quoted(&w.fox2)))]);
-        config.browser_overrides = vec![BrowserOverride {
-            desktop_file: FF.into(),
-            profile_args: Some(quoted(&w.fox2)),
-            display_name: None,
-            hidden: true,
-        }];
+        for (custom_hidden, listed_hidden) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut config = work_config(&w);
+            if custom_hidden {
+                config.browser_overrides.push(hide("custom:Work", Some(quoted(&w.fox2))));
+            }
+            if listed_hidden {
+                config.browser_overrides.push(hide(FF, Some(quoted(&w.fox2))));
+            }
+
+            assert!(fold(&mut config, &firefox(&w)));
+
+            let hidden = config.browser_overrides.iter().any(|o| o.hidden && o.desktop_file == FF);
+            assert_eq!(hidden, custom_hidden && listed_hidden, "custom {custom_hidden}, listed {listed_hidden}");
+            assert!(config.browser_overrides.iter().all(|o| o.desktop_file != "custom:Work"));
+        }
+    }
+
+    #[test]
+    fn the_folded_browser_takes_the_earlier_place_of_those_shown() {
+        let w = world();
+        let (c, l, o) = (custom_ref(&w), fox2_ref(&w), other_ref());
+        let cases: Vec<(&str, Vec<BrowserRef>, bool, bool, Vec<BrowserRef>)> = vec![
+            ("custom first and shown", vec![c.clone(), o.clone(), l.clone()], false, false, vec![l.clone(), o.clone()]),
+            ("listed first and shown", vec![l.clone(), o.clone(), c.clone()], false, false, vec![l.clone(), o.clone()]),
+            ("custom first but hidden", vec![c.clone(), o.clone(), l.clone()], true, false, vec![o.clone(), l.clone()]),
+            ("only the custom has a place", vec![o.clone(), c.clone()], false, false, vec![o.clone(), l.clone()]),
+            ("only the listed has a place", vec![o.clone(), l.clone()], false, false, vec![o.clone(), l.clone()]),
+            ("neither has a place", vec![o.clone()], false, false, vec![o.clone()]),
+            ("both hidden keeps the listed place", vec![c.clone(), o.clone(), l.clone()], true, true, vec![o.clone(), l.clone()]),
+            ("both hidden, only the custom has a place", vec![o.clone(), c.clone()], true, true, vec![o.clone(), l.clone()]),
+        ];
+        for (what, order, custom_hidden, listed_hidden, expected) in cases {
+            let mut config = work_config(&w);
+            config.browser_order = order;
+            if custom_hidden {
+                config.browser_overrides.push(hide("custom:Work", Some(quoted(&w.fox2))));
+            }
+            if listed_hidden {
+                config.browser_overrides.push(hide(FF, Some(quoted(&w.fox2))));
+            }
+
+            assert!(fold(&mut config, &firefox(&w)));
+
+            assert_eq!(config.browser_order, expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn every_entry_for_the_custom_browser_goes() {
+        let w = world();
+        let mut config = work_config(&w);
+        config.browser_order = vec![custom_ref(&w), other_ref()];
+        config.browser_overrides = vec![hide("custom:Work", Some(quoted(&w.fox2)))];
+
+        assert!(fold(&mut config, &firefox(&w)));
+
+        assert!(config.browser_order.iter().all(|o| !o.desktop_file.starts_with("custom:")));
+        assert!(config.browser_overrides.iter().all(|o| !o.desktop_file.starts_with("custom:")));
+    }
+
+    #[test]
+    fn a_custom_browser_that_is_not_folded_keeps_its_place_and_hidden_state() {
+        let w = world();
+        let mut config = config_with(vec![custom("Work", "/opt/other/browser", Some("--x".into()))]);
+        let work = BrowserRef { desktop_file: "custom:Work".into(), args: Some("--x".into()) };
+        config.browser_order = vec![other_ref(), work.clone()];
+        config.browser_overrides = vec![hide("custom:Work", Some("--x".into()))];
+        let before = config.clone();
+
+        assert!(!fold(&mut config, &firefox(&w)));
+
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    fn a_hidden_profile_stays_hidden_when_the_custom_browser_was_hidden_too() {
+        let w = world();
+        let mut config = work_config(&w);
+        config.browser_overrides = vec![
+            hide(FF, Some(quoted(&w.fox2))),
+            hide("custom:Work", Some(quoted(&w.fox2))),
+        ];
+
+        assert!(fold(&mut config, &firefox(&w)));
+
+        assert_eq!(config.browser_overrides.len(), 1);
+        assert!(config.browser_overrides[0].hidden);
+        assert_eq!(config.browser_overrides[0].display_name.as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn a_hidden_profile_is_shown_again_when_the_custom_browser_was_shown() {
+        let w = world();
+        let mut config = work_config(&w);
+        config.browser_overrides = vec![hide(FF, Some(quoted(&w.fox2)))];
 
         assert!(fold(&mut config, &firefox(&w)));
 

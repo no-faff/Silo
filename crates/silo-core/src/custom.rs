@@ -137,4 +137,46 @@ mod tests {
         assert!(!edit(&mut config, &custom("Work", "/opt/b", None), custom("Job", "/opt/b", None)));
         assert!(config.custom_browsers.is_empty());
     }
+
+    #[test]
+    fn an_edited_browser_keeps_its_place_and_hidden_state() {
+        let work = custom("Work", "/opt/b/browser", Some("--profile a"));
+        let found = |name: &str| crate::browser::BrowserEntry {
+            desktop_file: format!("{name}.desktop"),
+            display_name: name.into(),
+            icon: String::new(),
+            profile_args: None,
+            exec: name.into(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        };
+        let mut config = Config {
+            custom_browsers: vec![work.clone()],
+            browser_order: vec![reference(&work), BrowserRef { desktop_file: "brave.desktop".into(), args: None }],
+            ..Config::default()
+        };
+        let shown = |config: &Config| {
+            crate::browser::with_config(vec![found("brave")], config)
+                .into_iter()
+                .map(|e| e.display_name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&config), ["Work", "brave"]);
+
+        assert!(edit(&mut config, &work, custom("Job", "/opt/b/browser2", Some("--profile b"))));
+        assert_eq!(shown(&config), ["Job", "brave"]);
+
+        config.browser_overrides = vec![BrowserOverride {
+            desktop_file: "custom:Job".into(),
+            profile_args: Some("--profile b".into()),
+            display_name: None,
+            hidden: true,
+        }];
+        let job = custom("Job", "/opt/b/browser2", Some("--profile b"));
+        assert!(edit(&mut config, &job, custom("Boss", "/opt/b/browser3", Some("--profile c"))));
+        assert_eq!(shown(&config), ["brave"]);
+        assert_eq!(config.browser_overrides[0].desktop_file, "custom:Boss");
+        assert!(config.browser_overrides[0].hidden);
+    }
 }
