@@ -375,6 +375,38 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     dialog.present(Some(&rules.window));
 }
 
+/// The one line the Add and Edit custom browser dialog shows under its hint,
+/// and whether it stops the browser being saved. When several apply, the
+/// first of these wins: a name another custom browser has, a quote in the
+/// command, a quote in the arguments, a listed browser it would fold into,
+/// and a program that cannot be found, which is a warning that leaves saving
+/// open.
+fn custom_dialog_line(
+    name: &str,
+    name_taken: bool,
+    check: Result<(), silo_core::launcher::LaunchError>,
+    listed_as: Option<String>,
+    program_missing: bool,
+) -> Option<(String, bool)> {
+    use silo_core::launcher::LaunchError;
+    if name_taken {
+        return Some((format!("You already have a custom browser called \"{name}\"."), true));
+    }
+    match check {
+        Err(LaunchError::UnclosedQuoteInCommand { .. }) => {
+            return Some(("The command has a quote that isn't closed.".to_string(), true));
+        }
+        Err(LaunchError::UnclosedQuote { .. }) => {
+            return Some(("The arguments have a quote that isn't closed.".to_string(), true));
+        }
+        _ => {}
+    }
+    if let Some(shown) = listed_as {
+        return Some((format!("Silo already lists this browser as \"{shown}\"."), true));
+    }
+    program_missing.then(|| ("Silo can't find this program.".to_string(), false))
+}
+
 /// The dialog that adds a custom browser, or with `editing` changes that one.
 fn show_custom_browser_dialog(window: &adw::PreferencesWindow, editing: Option<config::CustomBrowser>) {
     let name_row = adw::EntryRow::builder()
@@ -500,25 +532,30 @@ fn show_custom_browser_dialog(window: &adw::PreferencesWindow, editing: Option<c
             let name = name_row.text().trim().to_string();
             let command = command_row.text().trim().to_string();
             let args = args_row.text().trim().to_string();
+            let args = (!args.is_empty()).then_some(args);
             let listed_as = (!command.is_empty())
                 .then(|| config::CustomBrowser {
                     name: name.clone(),
                     command: command.clone(),
-                    args: (!args.is_empty()).then_some(args),
+                    args: args.clone(),
                 })
                 .and_then(|custom| silo_core::fold::already_listed(&config_now, &detected, &custom));
-            let name_taken = silo_core::custom::name_taken(&config_now, &name, editing.as_ref());
-            let refusal = if name_taken {
-                Some(format!("You already have a custom browser called \"{name}\"."))
-            } else {
-                listed_as.map(|shown| format!("Silo already lists this browser as \"{shown}\"."))
-            };
-            already_listed.set_visible(refusal.is_some());
-            if let Some(refusal) = &refusal {
-                already_listed.set_label(refusal);
+            let line = custom_dialog_line(
+                &name,
+                silo_core::custom::name_taken(&config_now, &name, editing.as_ref()),
+                silo_core::launcher::check(&command, args.as_deref()),
+                listed_as,
+                silo_core::launcher::program_is_missing(&command, &silo_core::launcher::path_folders()),
+            );
+            let refusal = line.as_ref().is_some_and(|(_, refuses)| *refuses);
+            already_listed.set_visible(line.is_some());
+            if let Some((text, refuses)) = &line {
+                already_listed.set_label(text);
+                already_listed.remove_css_class(if *refuses { "warning" } else { "error" });
+                already_listed.add_css_class(if *refuses { "error" } else { "warning" });
             }
             let filled = !name.is_empty() && !command.is_empty();
-            dialog.set_response_enabled("add", filled && refusal.is_none());
+            dialog.set_response_enabled("add", filled && !refusal);
         }
     };
     update_add(&args_row);
@@ -1668,4 +1705,61 @@ fn when_done<T: Send + 'static>(
             Err(_) => gtk::glib::ControlFlow::Break,
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::custom_dialog_line;
+    use silo_core::launcher::LaunchError;
+
+    const COMMAND: fn() -> LaunchError = || LaunchError::UnclosedQuoteInCommand { command: "\"b".into() };
+    const ARGS: fn() -> LaunchError = || LaunchError::UnclosedQuote { arguments: "'x".into() };
+
+    fn line(
+        taken: bool,
+        check: Result<(), LaunchError>,
+        listed: Option<&str>,
+        missing: bool,
+    ) -> Option<(String, bool)> {
+        custom_dialog_line("Work", taken, check, listed.map(String::from), missing)
+    }
+
+    #[test]
+    fn nothing_wrong_shows_no_line() {
+        assert_eq!(line(false, Ok(()), None, false), None);
+    }
+
+    #[test]
+    fn each_fault_has_its_own_line_and_only_the_missing_program_still_allows_saving() {
+        assert_eq!(
+            line(true, Ok(()), None, false),
+            Some(("You already have a custom browser called \"Work\".".into(), true))
+        );
+        assert_eq!(
+            line(false, Err(COMMAND()), None, false),
+            Some(("The command has a quote that isn't closed.".into(), true))
+        );
+        assert_eq!(
+            line(false, Err(ARGS()), None, false),
+            Some(("The arguments have a quote that isn't closed.".into(), true))
+        );
+        assert_eq!(
+            line(false, Ok(()), Some("Firefox"), false),
+            Some(("Silo already lists this browser as \"Firefox\".".into(), true))
+        );
+        assert_eq!(
+            line(false, Ok(()), None, true),
+            Some(("Silo can't find this program.".into(), false))
+        );
+    }
+
+    #[test]
+    fn when_several_apply_the_first_in_the_order_given_wins() {
+        let all = |taken, check, listed| line(taken, check, listed, true);
+        assert_eq!(all(true, Err(COMMAND()), Some("F")).unwrap().0, "You already have a custom browser called \"Work\".");
+        assert_eq!(all(false, Err(COMMAND()), Some("F")).unwrap().0, "The command has a quote that isn't closed.");
+        assert_eq!(all(false, Err(ARGS()), Some("F")).unwrap().0, "The arguments have a quote that isn't closed.");
+        assert_eq!(all(false, Ok(()), Some("F")).unwrap().0, "Silo already lists this browser as \"F\".");
+        assert_eq!(all(false, Ok(()), None).unwrap().0, "Silo can't find this program.");
+    }
 }

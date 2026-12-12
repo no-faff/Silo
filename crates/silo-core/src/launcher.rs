@@ -163,6 +163,12 @@ pub fn classify(error: &io::Error, program: &str, file: &Path) -> LaunchError {
     let message = format!("failed to launch {program}: {error}");
     let program = program.to_string();
     if error.kind() == io::ErrorKind::NotFound {
+        // The system also reports a missing file when a script exists but the
+        // interpreter named on its `#!` line does not, so the program is only
+        // called missing when nothing is there.
+        if file.exists() {
+            return LaunchError::Other(message);
+        }
         return LaunchError::NotFound { program, message };
     }
     if error.raw_os_error() == Some(ENOEXEC) {
@@ -177,6 +183,47 @@ pub fn classify(error: &io::Error, program: &str, file: &Path) -> LaunchError {
         }
     }
     LaunchError::Other(message)
+}
+
+/// Whether a custom browser's command and arguments can be split into words.
+/// A command that is an existing file is the program as it stands, so a quote
+/// in its name is not a fault. Returns the same two kinds `words` returns, and
+/// starts nothing.
+pub fn check(command: &str, args: Option<&str>) -> Result<(), LaunchError> {
+    if !is_existing_file(command) && shlex::split(command).is_none() {
+        return Err(LaunchError::UnclosedQuoteInCommand { command: command.to_string() });
+    }
+    match args {
+        Some(args) if shlex::split(args).is_none() => {
+            Err(LaunchError::UnclosedQuote { arguments: args.to_string() })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `command`, with a leading `~` taken as the home folder, names an
+/// existing file.
+fn is_existing_file(command: &str) -> bool {
+    command.contains('/') && Path::new(&expand_home(command)).is_file()
+}
+
+/// Whether the program a custom browser's command runs is certainly not there:
+/// a word with a `/` that names nothing, or a bare word in none of `folders`.
+/// A folder counts as there. A command that cannot be split is not reported,
+/// as `check` reports it.
+pub fn program_is_missing(command: &str, folders: &[PathBuf]) -> bool {
+    if is_existing_file(command) {
+        return false;
+    }
+    let Some(word) = shlex::split(command).and_then(|words| words.into_iter().next()) else {
+        return false;
+    };
+    let program = expand_home(&word);
+    if program.contains('/') {
+        !Path::new(&program).exists()
+    } else {
+        find_on_path(&program, folders).is_none()
+    }
 }
 
 /// The folders of the PATH, in order.
@@ -284,6 +331,13 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_script_whose_interpreter_is_missing_is_not_called_a_missing_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = file_with_mode(temp.path(), "browser", b"#!/nonexistent/interpreter\n", 0o755);
+        assert!(matches!(launch(&entry(&file, None), "https://x.org/"), Err(LaunchError::Other(_))));
     }
 
     #[test]
@@ -397,6 +451,57 @@ mod tests {
     fn a_found_browsers_failure_has_no_message_of_its_own() {
         let found = BrowserEntry { desktop_file: "firefox.desktop".into(), ..entry("firefox", None) };
         assert_eq!(failure_text(&found, &LaunchError::NotFound { program: "firefox".into(), message: "m".into() }), None);
+    }
+
+    #[test]
+    fn the_check_finds_an_unclosed_quote_in_the_arguments_or_the_command() {
+        assert_eq!(
+            check("/opt/b", Some("--profile 'x")),
+            Err(LaunchError::UnclosedQuote { arguments: "--profile 'x".into() })
+        );
+        assert_eq!(
+            check("\"/opt/b", None),
+            Err(LaunchError::UnclosedQuoteInCommand { command: "\"/opt/b".into() })
+        );
+        assert_eq!(check("/opt/b", Some("--profile '/a b'")), Ok(()));
+        assert_eq!(check("/opt/b", None), Ok(()));
+    }
+
+    #[test]
+    fn a_command_that_is_an_existing_file_is_never_a_quote_fault() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = file_with_mode(temp.path(), "Bob's browser", b"#!/bin/sh\n", 0o755);
+        assert_eq!(check(&file, None), Ok(()));
+        let absent = temp.path().join("Bob's absent").to_string_lossy().into_owned();
+        assert!(check(&absent, None).is_err());
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_not_found_by_the_dialog_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let folders = [temp.path().to_path_buf()];
+        assert!(program_is_missing("/nonexistent/folder/browser", &folders));
+        assert!(program_is_missing("nosuchbrowser --flag", &folders));
+        assert!(program_is_missing("/nonexistent/browser --flag", &folders));
+    }
+
+    #[test]
+    fn a_program_on_the_path_or_at_a_path_is_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = file_with_mode(temp.path(), "mybrowser", b"#!/bin/sh\n", 0o755);
+        let folders = [temp.path().to_path_buf()];
+        assert!(!program_is_missing(&file, &folders));
+        assert!(!program_is_missing(&format!("{file} --flag"), &folders));
+        assert!(!program_is_missing("mybrowser", &folders));
+        assert!(!program_is_missing("mybrowser --flag", &folders));
+        // a folder counts as found: the launch message tells it apart
+        assert!(!program_is_missing(temp.path().to_str().unwrap(), &folders));
+    }
+
+    #[test]
+    fn the_dialog_check_does_not_report_what_it_cannot_split_or_an_empty_command() {
+        assert!(!program_is_missing("\"/nonexistent/b", &[]));
+        assert!(!program_is_missing("", &[]));
     }
 
     #[test]
