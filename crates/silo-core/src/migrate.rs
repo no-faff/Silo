@@ -294,10 +294,10 @@ mod tests {
     fn settings_follow_a_profile_folder_that_has_moved() {
         let old = "--profile '/home/x/.mozilla/firefox/bb.Profile 1'";
         let mut config = Config {
-            fallback_browser: Some(browser(FF, Some(&old))),
-            rules: vec![rule("a.com", FF, Some(&old))],
-            browser_order: vec![browser(FF, Some(&old))],
-            browser_overrides: vec![over(Some(&old), Some("Work"), true)],
+            fallback_browser: Some(browser(FF, Some(old))),
+            rules: vec![rule("a.com", FF, Some(old))],
+            browser_order: vec![browser(FF, Some(old))],
+            browser_overrides: vec![over(Some(old), Some("Work"), true)],
             ..Config::default()
         };
 

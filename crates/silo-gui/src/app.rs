@@ -172,7 +172,15 @@ fn handle_url(app: &adw::Application, url: &str) {
         return;
     }
 
-    crate::picker::show(app, launch_url, heading.as_deref(), hint.as_deref(), &browsers, &config, processed.was_redirected, processed.office_doc, rule_pattern.as_deref());
+    let link = crate::picker::Link {
+        url: launch_url,
+        heading: heading.as_deref(),
+        hint: hint.as_deref(),
+        was_redirected: processed.was_redirected,
+        office_doc: processed.office_doc,
+        rule_pattern: rule_pattern.as_deref(),
+    };
+    crate::picker::show(app, &link, &browsers, &config);
 }
 
 pub fn show_error_dialog(app: &adw::Application, heading: &str, body: &str) {

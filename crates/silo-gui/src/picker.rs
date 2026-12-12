@@ -54,18 +54,25 @@ fn load_picker_css() {
     });
 }
 
+/// What the picker is for: the link, and what is shown and saved about it.
+pub struct Link<'a> {
+    pub url: &'a str,
+    pub heading: Option<&'a str>,
+    pub hint: Option<&'a str>,
+    pub was_redirected: bool,
+    pub office_doc: Option<silo_core::url::OfficeDocType>,
+    /// The pattern a rule saved with "Always" has; the heading when `None`.
+    pub rule_pattern: Option<&'a str>,
+}
+
 /// Returns the picker window so callers can overlay dialogs on it.
 pub fn show(
     app: &adw::Application,
-    url: &str,
-    heading: Option<&str>,
-    hint: Option<&str>,
+    link: &Link,
     browsers: &[BrowserEntry],
     config: &Config,
-    was_redirected: bool,
-    office_doc: Option<silo_core::url::OfficeDocType>,
-    rule_pattern: Option<&str>,
 ) -> adw::ApplicationWindow {
+    let Link { url, heading, hint, was_redirected, office_doc, rule_pattern } = *link;
     load_picker_css();
 
     let url = url.to_string();

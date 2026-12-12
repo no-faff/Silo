@@ -45,7 +45,15 @@ pub fn show(app: &adw::Application, url: Option<String>) {
             } else {
                 (processed.domain.as_deref().map(|s| s.to_string()), None, None)
             };
-            crate::picker::show(app, &processed.final_url, heading.as_deref(), hint.as_deref(), &browsers, &default_config, processed.was_redirected, processed.office_doc, rule_pattern.as_deref());
+            let link = crate::picker::Link {
+                url: &processed.final_url,
+                heading: heading.as_deref(),
+                hint: hint.as_deref(),
+                was_redirected: processed.was_redirected,
+                office_doc: processed.office_doc,
+                rule_pattern: rule_pattern.as_deref(),
+            };
+            crate::picker::show(app, &link, &browsers, &default_config);
         }
     }
 

@@ -462,7 +462,8 @@ mod tests {
     fn the_folded_browser_takes_the_earlier_place_of_those_shown() {
         let w = world();
         let (c, l, o) = (custom_ref(&w), fox2_ref(&w), other_ref());
-        let cases: Vec<(&str, Vec<BrowserRef>, bool, bool, Vec<BrowserRef>)> = vec![
+        type Case<'a> = (&'a str, Vec<BrowserRef>, bool, bool, Vec<BrowserRef>);
+        let cases: Vec<Case> = vec![
             ("custom first and shown", vec![c.clone(), o.clone(), l.clone()], false, false, vec![l.clone(), o.clone()]),
             ("listed first and shown", vec![l.clone(), o.clone(), c.clone()], false, false, vec![l.clone(), o.clone()]),
             ("custom first but hidden", vec![c.clone(), o.clone(), l.clone()], true, false, vec![o.clone(), l.clone()]),
