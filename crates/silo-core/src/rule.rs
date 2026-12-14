@@ -40,8 +40,12 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
         if text.is_empty() {
             return false;
         }
-        return format!("{domain}{}", read_path(&path)).contains(text);
-    }
+        let path = read_path(&path);
+        // an internationalised domain is stored in its xn-- form, so the text
+        // is also looked for in the domain as a person reads it
+        let (unicode_domain, _) = idna::domain_to_unicode(&domain);
+        return format!("{domain}{path}").contains(text)
+            || format!("{unicode_domain}{path}").contains(text);    }
 
     match pattern.find('/') {
         None => {
@@ -57,18 +61,31 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
     }
 }
 
-/// A path as a person reads it: %20 is a space and %C3%A9 is an e acute. An
-/// encoded /, ? or # stays encoded, as it is part of a name and not a place
-/// where the path divides or ends.
+/// A path as a person reads it, in lower case: %20 is a space and %C3%A9 is
+/// an e acute.
 fn read_path(path: &str) -> String {
-    const HELD: [(&str, &str); 3] = [("%2f", "\u{1}2f"), ("%3f", "\u{1}3f"), ("%23", "\u{1}23")];
-    let mut held = path.to_lowercase();
-    for (encoded, mark) in HELD {
-        held = held.replace(encoded, mark);
-    }
-    let mut read = percent_decode_str(&held).decode_utf8_lossy().to_lowercase();
-    for (encoded, mark) in HELD {
-        read = read.replace(mark, encoded);
+    decode_percent(path).to_lowercase()
+}
+
+/// Text with its percent-escapes decoded, keeping its capitals. An encoded /,
+/// ? or # stays encoded, as it is part of a name and not a place where the
+/// path divides or ends.
+fn decode_percent(text: &str) -> String {
+    const KEPT: [&str; 3] = ["%2f", "%3f", "%23"];
+    let lower = text.to_ascii_lowercase();
+    let mut read = String::new();
+    let mut at = 0;
+    while at < text.len() {
+        let next = KEPT
+            .iter()
+            .filter_map(|kept| lower[at..].find(kept).map(|found| at + found))
+            .min();
+        let end = next.unwrap_or(text.len());
+        read.push_str(&percent_decode_str(&text[at..end]).decode_utf8_lossy());
+        if let Some(found) = next {
+            read.push_str(&text[found..found + 3]);
+        }
+        at = end + 3;
     }
     read
 }
@@ -1012,6 +1029,24 @@ mod tests {
         assert!(!url_matches("x.org", "/a%23x", "contains:#x"));
         assert!(url_matches("x.org", "/a%2Fb", "contains:a%2fb"));
         assert!(url_matches("x.org", "/a/b%20c", "contains:a/b c"));
+    }
+
+    #[test]
+    fn a_control_character_in_a_path_is_not_an_encoded_slash() {
+        // %01 followed by the text 2f decodes to a control character and 2f
+        assert!(!url_matches("x.org", "/a%012fb", "contains:%2f"));
+        assert!(url_matches("x.org", "/a%2fb%012f", "contains:%2f"));
+    }
+
+    #[test]
+    fn contains_reads_a_domain_written_in_its_own_letters() {
+        let (domain, path) = processed("https://münchen.example/x");
+        assert!(domain.starts_with("xn--"));
+        assert!(url_matches(&domain, &path, "contains:münchen"));
+        assert!(url_matches(&domain, &path, "contains:münchen.example/x"));
+        assert!(url_matches(&domain, &path, "contains:xn--"));
+        assert!(!url_matches(&domain, &path, "contains:berlin"));
+        assert!(link_matches("https://example.org/münchen", "contains:münchen"));
     }
 
     #[test]
