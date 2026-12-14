@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.4.0
+
+### Added
+
+- Rules can look for a word anywhere in a link's domain or path. A rule
+  written `contains:foo` opens every link with foo in its domain or path
+  in the browser you choose, so `contains:corp` catches `corp.com`,
+  `intranet.corp.net/wiki` and `github.com/corp-tools`. It ignores
+  capitals, does not look at what follows a `?` or `#`, and for a link
+  wrapped by Outlook SafeLinks or Google it looks at the real
+  destination. It finds a word in a domain written in its own letters,
+  so `contains:münchen` matches `münchen.example`. An address pasted
+  after `contains:` is saved as the part the rule looks at:
+  `contains:https://foo.com:8080/x?q=1` is saved as
+  `contains:foo.com/x`. Thanks to @kazukiii for suggesting it. See #20.
+- The Add and Edit rule dialogs say so when a pattern cannot match any
+  link, and do not save it until it is fixed: a `*` anywhere but a
+  leading `*.` or a closing `/*` (such as `*foo*`, which never matched
+  anything), a `*` or a leading dot after `ext:`, `ext:` with no
+  extension, and `contains:` with no text. For `*foo*` the dialog
+  suggests `contains:foo`. A rule already saved in one of these forms is
+  listed as before and shows the same line when it is edited. The hint
+  under the pattern names `contains:foo`.
+
+### Changed
+
+- The group on the Rules page is called "Link rules", not "Domain
+  rules", and says that the rule nearest the top is used when several
+  match. The Welcome page says rules can be words in a link.
+- A rule you add goes ahead of an earlier rule that would catch its
+  links, and that includes `contains:` rules: `contains:github.com/gist`
+  goes ahead of `github.com`, and a domain rule made with the picker's
+  Always button goes ahead of a `contains:` rule that matches the same
+  link.
+- Two rules whose patterns differ only in capitals are one rule: adding
+  `GitHub.com` when `github.com` has a rule replaces that rule instead
+  of listing a second. A `HTTPS://` in capitals at the start of a
+  pattern comes off like a lower-case one.
+
+### Fixed
+
+- Pressing Escape in the Add or Edit rule dialog, or in the Add or Edit
+  custom browser dialog, closes it without saving. Escape had saved
+  whatever was typed.
+
 ## 1.3.1
 
 ### Added
