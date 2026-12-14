@@ -375,7 +375,124 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     dialog.present(Some(&rules.window));
 }
 
-fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
+/// The one line the Add and Edit custom browser dialog shows under its hint,
+/// and whether it stops the browser being saved. When several apply, the
+/// first of these wins: a name another custom browser has, a quote in the
+/// command, a quote in the arguments, a listed browser it would fold into,
+/// and a program that cannot be found, which is a warning that leaves saving
+/// open.
+fn custom_dialog_line(
+    name: &str,
+    name_taken: bool,
+    check: Result<(), silo_core::launcher::LaunchError>,
+    listed_as: Option<String>,
+    program_missing: bool,
+) -> Option<(String, bool)> {
+    use silo_core::launcher::LaunchError;
+    if name_taken {
+        return Some((format!("You already have a custom browser called \"{name}\"."), true));
+    }
+    match check {
+        Err(LaunchError::UnclosedQuoteInCommand { .. }) => {
+            return Some(("The command has a quote that isn't closed.".to_string(), true));
+        }
+        Err(LaunchError::UnclosedQuote { .. }) => {
+            return Some(("The arguments have a quote that isn't closed.".to_string(), true));
+        }
+        _ => {}
+    }
+    if let Some(shown) = listed_as {
+        return Some((format!("Silo already lists this browser as \"{shown}\"."), true));
+    }
+    program_missing.then(|| ("Silo can't find this program.".to_string(), false))
+}
+
+/// What the dialog that asks before a custom browser is deleted says is using
+/// it: the rules, the browser for links no rule matches, or both.
+fn delete_body(rules: usize, fallback: bool) -> String {
+    let counted = if rules == 1 { "1 rule uses it".to_string() } else { format!("{rules} rules use it") };
+    match (rules, fallback) {
+        (0, _) => "It opens links that no rule matches. Choose where they open instead.".to_string(),
+        (_, true) => format!("{counted}, and it opens links that no rule matches. Choose where those links open instead."),
+        (1, false) => format!("{counted}. Choose where its links open instead."),
+        (_, false) => format!("{counted}. Choose where their links open instead."),
+    }
+}
+
+/// Rebuilds Settings on the Browsers page from what is saved.
+fn show_browsers_page_again(window: &adw::PreferencesWindow) {
+    if let Some(app) = window.application().and_downcast::<adw::Application>() {
+        window.destroy();
+        let config = config::load();
+        let browsers = silo_core::browser::discover_with_config(&config);
+        show_on_page(&app, &config, &browsers, Some("browsers"));
+    }
+}
+
+/// Deletes a custom browser. If nothing opens it, it goes at once. If a rule
+/// or the browser for links no rule matches opens it, a dialog asks where
+/// those links open instead, with the picker as the choice it starts on.
+fn delete_custom_browser(window: &adw::PreferencesWindow, custom: &config::CustomBrowser) {
+    let config = config::load();
+    let (rules, fallback) = silo_core::custom::uses(&config, custom);
+    if rules == 0 && !fallback {
+        let mut config = config;
+        // a browser that was changed or deleted elsewhere in the meantime
+        // saves nothing, and the page shows what is there now
+        if !silo_core::custom::delete(&mut config, custom, None) || crate::app::save_config(&config) {
+            show_browsers_page_again(window);
+        }
+        return;
+    }
+
+    // the browsers the picker shows, in its order, without this one
+    let own = silo_core::custom::reference(custom);
+    let others: Vec<BrowserEntry> = silo_core::browser::with_config(silo_core::browser::discover(), &config)
+        .into_iter()
+        .filter(|b| !(b.desktop_file == own.desktop_file && b.profile_args == own.args))
+        .collect();
+    let mut names = vec!["Show the picker".to_string()];
+    names.extend(others.iter().map(|b| b.display_name.clone()));
+    let choices = gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let combo = adw::ComboRow::builder().title("Open them in").model(&choices).selected(0).build();
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.append(&combo);
+
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Delete \"{}\"?", custom.name))
+        .body(delete_body(rules, fallback))
+        .extra_child(&list)
+        .build();
+    dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    dialog.set_close_response("cancel");
+
+    let window_ref = window.clone();
+    let custom = custom.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response != "delete" {
+            return;
+        }
+        let instead = match combo.selected() {
+            0 => None,
+            n => others.get(n as usize - 1).map(|b| BrowserRef {
+                desktop_file: b.desktop_file.clone(),
+                args: b.profile_args.clone(),
+            }),
+        };
+        let mut config = config::load();
+        if !silo_core::custom::delete(&mut config, &custom, instead) || crate::app::save_config(&config) {
+            show_browsers_page_again(&window_ref);
+        }
+    });
+    dialog.present(Some(window));
+}
+
+/// The dialog that adds a custom browser, or with `editing` changes that one.
+fn show_custom_browser_dialog(window: &adw::PreferencesWindow, editing: Option<config::CustomBrowser>) {
     let name_row = adw::EntryRow::builder()
         .title("Name")
         .activates_default(true)
@@ -432,6 +549,11 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         .title("Arguments (optional)")
         .activates_default(true)
         .build();
+    if let Some(custom) = &editing {
+        name_row.set_text(&custom.name);
+        command_row.set_text(&custom.command);
+        args_row.set_text(custom.args.as_deref().unwrap_or(""));
+    }
 
     let hint = gtk::Label::builder()
         .label("Full path to the browser, e.g. /usr/bin/qutebrowser or ~/Apps/browser.AppImage")
@@ -455,33 +577,81 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         .build();
     outer.append(&content);
     outer.append(&hint);
+    let already_listed = gtk::Label::builder()
+        .css_classes(["error", "caption"])
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .visible(false)
+        .build();
+    outer.append(&already_listed);
 
+    let (heading, button) = if editing.is_some() {
+        ("Edit custom browser", "Save")
+    } else {
+        ("Add custom browser", "Add")
+    };
     let dialog = adw::AlertDialog::builder()
-        .heading("Add custom browser")
+        .heading(heading)
         .body("For browsers not detected automatically, such as AppImages or portable builds.")
         .extra_child(&outer)
         .build();
-    dialog.add_responses(&[("cancel", "Cancel"), ("add", "Add")]);
+    dialog.add_responses(&[("cancel", "Cancel"), ("add", button)]);
     dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("add"));
     // Enter in a field presses Add, so Add waits for a name and a command
     dialog.set_response_enabled("add", false);
+    // Add waits for a name and a command, and refuses a name another custom
+    // browser has and a browser that Silo would fold into one it already
+    // lists.
+    let config_now = config::load();
+    let detected = silo_core::browser::discover();
     let update_add = {
         let dialog = dialog.clone();
         let name_row = name_row.clone();
         let command_row = command_row.clone();
+        let args_row = args_row.clone();
+        let already_listed = already_listed.clone();
+        let editing = editing.clone();
         move |_: &adw::EntryRow| {
-            let filled = !name_row.text().trim().is_empty() && !command_row.text().trim().is_empty();
-            dialog.set_response_enabled("add", filled);
+            let name = name_row.text().trim().to_string();
+            let command = command_row.text().trim().to_string();
+            let args = args_row.text().trim().to_string();
+            let args = (!args.is_empty()).then_some(args);
+            let listed_as = (!command.is_empty())
+                .then(|| config::CustomBrowser {
+                    name: name.clone(),
+                    command: command.clone(),
+                    args: args.clone(),
+                })
+                .and_then(|custom| silo_core::fold::already_listed(&config_now, &detected, &custom));
+            let line = custom_dialog_line(
+                &name,
+                silo_core::custom::name_taken(&config_now, &name, editing.as_ref()),
+                silo_core::launcher::check(&command, args.as_deref()),
+                listed_as,
+                silo_core::launcher::program_is_missing(&command, &silo_core::launcher::path_folders()),
+            );
+            let refusal = line.as_ref().is_some_and(|(_, refuses)| *refuses);
+            already_listed.set_visible(line.is_some());
+            if let Some((text, refuses)) = &line {
+                already_listed.set_label(text);
+                already_listed.remove_css_class(if *refuses { "warning" } else { "error" });
+                already_listed.add_css_class(if *refuses { "error" } else { "warning" });
+            }
+            let filled = !name.is_empty() && !command.is_empty();
+            dialog.set_response_enabled("add", filled && !refusal);
         }
     };
+    update_add(&args_row);
     name_row.connect_changed(update_add.clone());
-    command_row.connect_changed(update_add);
+    command_row.connect_changed(update_add.clone());
+    args_row.connect_changed(update_add);
 
     let name_ref = name_row.clone();
     let command_ref = command_row.clone();
     let args_ref = args_row.clone();
     let window_ref = window.clone();
+    let editing_ref = editing.clone();
 
     dialog.connect_response(None, move |_, response| {
         if response == "cancel" {
@@ -498,14 +668,19 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
         let args = if args_text.is_empty() { None } else { Some(args_text) };
 
         let mut config = config::load();
-        config.custom_browsers.push(config::CustomBrowser {
-            name,
-            command,
-            args,
-        });
+        let custom = config::CustomBrowser { name, command, args };
+        // an edit of a browser that was deleted or renamed elsewhere in the
+        // meantime saves nothing, and the page below shows what is there now
+        let changed = match &editing_ref {
+            Some(old) => silo_core::custom::edit(&mut config, old, custom),
+            None => {
+                config.custom_browsers.push(custom);
+                true
+            }
+        };
 
         // a refused save keeps the window, so the message stays on screen
-        if !crate::app::save_config(&config) {
+        if changed && !crate::app::save_config(&config) {
             return;
         }
 
@@ -518,6 +693,27 @@ fn show_add_custom_browser_dialog(window: &adw::PreferencesWindow) {
     });
 
     dialog.present(Some(window));
+}
+
+/// Opens Settings on the Browsers page with the edit dialog of the custom
+/// browser saved with this `name`, `command` and `args` open. If no custom
+/// browser is saved exactly so any more, only the page opens.
+pub fn edit_custom_browser(app: &adw::Application, name: &str, command: &str, args: Option<&str>) {
+    let (config, browsers) = crate::app::load_config_and_browsers();
+    let window = match present_open(app) {
+        Some(open) => {
+            open.set_visible_page_name("browsers");
+            open
+        }
+        None => show_on_page(app, &config, &browsers, Some("browsers")),
+    };
+    let found = config
+        .custom_browsers
+        .iter()
+        .find(|c| c.name == name && c.command == command && c.args.as_deref() == args);
+    if let Some(custom) = found {
+        show_custom_browser_dialog(&window, Some(custom.clone()));
+    }
 }
 
 /// Brings the open Settings window forward, if there is one.
@@ -712,6 +908,8 @@ pub fn show_on_page(
     let all_browsers = {
         let mut b = silo_core::browser::discover();
         silo_core::browser::apply_names(&mut b, config);
+        let custom = silo_core::browser::custom_entries(config, &b);
+        b.extend(custom);
         // Apply same ordering as the picker so the settings list matches
         if !config.browser_order.is_empty() {
             b.sort_by_key(|e| e.order_in(&config.browser_order));
@@ -720,8 +918,8 @@ pub fn show_on_page(
     };
 
     let detected_group = adw::PreferencesGroup::builder()
-        .title("Detected browsers")
-        .description("Browsers and profiles found on your system. Hide any you do not use. Reorder with the arrow buttons.")
+        .title("Browsers")
+        .description("Browsers and profiles found on your system, and any you added. Hide any you do not use. Reorder with the arrow buttons.")
         .build();
 
     let refresh_btn = gtk::Button::builder()
@@ -748,15 +946,59 @@ pub fn show_on_page(
             .iter()
             .any(|o| o.hidden && entry.answers_to(&o.desktop_file, o.profile_args.as_deref()));
 
+        let custom = config
+            .custom_browsers
+            .iter()
+            .find(|c| {
+                entry.desktop_file == format!("custom:{}", c.name)
+                    && entry.exec == c.command
+                    && entry.profile_args == c.args
+            })
+            .cloned();
+        let subtitle = match &custom {
+            Some(cb) => match &cb.args {
+                Some(args) => format!("{} {}", cb.command, args),
+                None => cb.command.clone(),
+            },
+            None => entry.desktop_file.clone(),
+        };
         let row = adw::ActionRow::builder()
             .use_markup(false)
             .title(&entry.display_name)
-            .subtitle(&entry.desktop_file)
+            .subtitle(&subtitle)
             .build();
 
-        let icon = gtk::Image::from_icon_name(&entry.icon);
-        icon.set_pixel_size(24);
+        let icon = crate::app::browser_icon(&entry.icon, 24);
         row.add_prefix(&icon);
+
+        // a custom browser has its edit and delete buttons before the switch,
+        // so every row's switch and arrows line up
+        if let Some(cb) = custom {
+            let edit_btn = gtk::Button::builder()
+                .icon_name("document-edit-symbolic")
+                .tooltip_text("Edit custom browser")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let window_for_edit = window.clone();
+            let custom_for_edit = cb.clone();
+            edit_btn.connect_clicked(move |_| {
+                show_custom_browser_dialog(&window_for_edit, Some(custom_for_edit.clone()));
+            });
+            row.add_suffix(&edit_btn);
+
+            let delete_btn = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Delete custom browser")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let window_for_del = window.clone();
+            delete_btn.connect_clicked(move |_| {
+                delete_custom_browser(&window_for_del, &cb);
+            });
+            row.add_suffix(&delete_btn);
+        }
 
         // Hide/show toggle
         let toggle = gtk::Switch::builder()
@@ -872,59 +1114,16 @@ pub fn show_on_page(
         .description("Add browsers that were not detected automatically.")
         .build();
 
-    let add_custom_btn = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
-        .tooltip_text("Add custom browser")
-        .css_classes(["flat"])
-        .valign(gtk::Align::Center)
+    let add_row = adw::ActionRow::builder()
+        .title("Add custom browser")
+        .activatable(true)
         .build();
-
+    add_row.add_prefix(&gtk::Image::from_icon_name("list-add-symbolic"));
     let window_for_custom = window.clone();
-    add_custom_btn.connect_clicked(move |_| {
-        show_add_custom_browser_dialog(&window_for_custom);
+    add_row.connect_activated(move |_| {
+        show_custom_browser_dialog(&window_for_custom, None);
     });
-    custom_group.set_header_suffix(Some(&add_custom_btn));
-
-    for cb in &config.custom_browsers {
-        let subtitle = match &cb.args {
-            Some(args) => format!("{} {}", cb.command, args),
-            None => cb.command.clone(),
-        };
-
-        let row = adw::ActionRow::builder()
-            .use_markup(false)
-            .title(&cb.name)
-            .subtitle(&subtitle)
-            .build();
-
-        let delete_btn = gtk::Button::builder()
-            .icon_name("user-trash-symbolic")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
-
-        let group_for_del = custom_group.clone();
-        let row_ref = row.clone();
-        let name_for_del = cb.name.clone();
-        let cmd_for_del = cb.command.clone();
-        delete_btn.connect_clicked(move |_| {
-            let mut config = config::load();
-            config.custom_browsers.retain(|cb| !(cb.name == name_for_del && cb.command == cmd_for_del));
-            if crate::app::save_config(&config) {
-                group_for_del.remove(&row_ref);
-            }
-        });
-
-        row.add_suffix(&delete_btn);
-        custom_group.add(&row);
-    }
-
-    if config.custom_browsers.is_empty() {
-        let empty_row = adw::ActionRow::builder()
-            .title("No custom browsers")
-            .build();
-        custom_group.add(&empty_row);
-    }
+    custom_group.add(&add_row);
 
     browsers_page.add(&custom_group);
 
@@ -1214,6 +1413,7 @@ pub fn show_on_page(
     let url_for_open = url_row.clone();
     let browser_for_open = open_browser_row.clone();
     let browsers_for_open = browsers.to_vec();
+    let window_for_open = window.clone();
     open_btn.connect_clicked(move |_| {
         let text = url_for_open.text().to_string();
         if text.is_empty() {
@@ -1224,6 +1424,7 @@ pub fn show_on_page(
         if let Some(entry) = browsers_for_open.get(selected)
             && let Err(e) = silo_core::launcher::launch(entry, &processed.final_url) {
                 eprintln!("silo: {e}");
+                crate::app::launch_failure_dialog(entry, &e, || {}).present(Some(&window_for_open));
             }
     });
 
@@ -1297,6 +1498,7 @@ pub fn show_on_page(
     let url_for_check = url_row.clone();
     let browser_for_check = open_browser_row.clone();
     let browsers_for_check = browsers.to_vec();
+    let window_for_check = window.clone();
     check_btn_row.connect_activated(move |_| {
         let text = url_for_check.text().to_string();
         if text.is_empty() {
@@ -1311,6 +1513,7 @@ pub fn show_on_page(
         if let Some(entry) = browsers_for_check.get(selected)
             && let Err(e) = silo_core::launcher::launch(entry, &report_url) {
                 eprintln!("silo: {e}");
+                crate::app::launch_failure_dialog(entry, &e, || {}).present(Some(&window_for_check));
             }
     });
 
@@ -1576,4 +1779,76 @@ fn when_done<T: Send + 'static>(
             Err(_) => gtk::glib::ControlFlow::Break,
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{custom_dialog_line, delete_body};
+    use silo_core::launcher::LaunchError;
+
+    const COMMAND: fn() -> LaunchError = || LaunchError::UnclosedQuoteInCommand { command: "\"b".into() };
+    const ARGS: fn() -> LaunchError = || LaunchError::UnclosedQuote { arguments: "'x".into() };
+
+    fn line(
+        taken: bool,
+        check: Result<(), LaunchError>,
+        listed: Option<&str>,
+        missing: bool,
+    ) -> Option<(String, bool)> {
+        custom_dialog_line("Work", taken, check, listed.map(String::from), missing)
+    }
+
+    #[test]
+    fn nothing_wrong_shows_no_line() {
+        assert_eq!(line(false, Ok(()), None, false), None);
+    }
+
+    #[test]
+    fn each_fault_has_its_own_line_and_only_the_missing_program_still_allows_saving() {
+        assert_eq!(
+            line(true, Ok(()), None, false),
+            Some(("You already have a custom browser called \"Work\".".into(), true))
+        );
+        assert_eq!(
+            line(false, Err(COMMAND()), None, false),
+            Some(("The command has a quote that isn't closed.".into(), true))
+        );
+        assert_eq!(
+            line(false, Err(ARGS()), None, false),
+            Some(("The arguments have a quote that isn't closed.".into(), true))
+        );
+        assert_eq!(
+            line(false, Ok(()), Some("Firefox"), false),
+            Some(("Silo already lists this browser as \"Firefox\".".into(), true))
+        );
+        assert_eq!(
+            line(false, Ok(()), None, true),
+            Some(("Silo can't find this program.".into(), false))
+        );
+    }
+
+    #[test]
+    fn when_several_apply_the_first_in_the_order_given_wins() {
+        let all = |taken, check, listed| line(taken, check, listed, true);
+        assert_eq!(all(true, Err(COMMAND()), Some("F")).unwrap().0, "You already have a custom browser called \"Work\".");
+        assert_eq!(all(false, Err(COMMAND()), Some("F")).unwrap().0, "The command has a quote that isn't closed.");
+        assert_eq!(all(false, Err(ARGS()), Some("F")).unwrap().0, "The arguments have a quote that isn't closed.");
+        assert_eq!(all(false, Ok(()), Some("F")).unwrap().0, "Silo already lists this browser as \"F\".");
+        assert_eq!(all(false, Ok(()), None).unwrap().0, "Silo can't find this program.");
+    }
+
+    #[test]
+    fn the_delete_dialog_says_what_uses_the_browser() {
+        assert_eq!(
+            delete_body(3, true),
+            "3 rules use it, and it opens links that no rule matches. Choose where those links open instead."
+        );
+        assert_eq!(
+            delete_body(1, true),
+            "1 rule uses it, and it opens links that no rule matches. Choose where those links open instead."
+        );
+        assert_eq!(delete_body(3, false), "3 rules use it. Choose where their links open instead.");
+        assert_eq!(delete_body(1, false), "1 rule uses it. Choose where its links open instead.");
+        assert_eq!(delete_body(0, true), "It opens links that no rule matches. Choose where they open instead.");
+    }
 }

@@ -788,4 +788,26 @@ mod tests {
         // not across the two lines
         assert!(!matches_filter("example.com", "Brave", "combrave"));
     }
+
+    #[test]
+    fn a_hidden_custom_browser_still_opens_for_its_rules() {
+        use crate::config::{BrowserOverride, Config, CustomBrowser};
+        let custom = CustomBrowser { name: "Work".into(), command: "/opt/w".into(), args: None };
+        let config = Config {
+            custom_browsers: vec![custom],
+            rules: vec![Rule {
+                pattern: "work.test".into(),
+                browser: Some(BrowserRef { desktop_file: "custom:Work".into(), args: None }),
+            }],
+            browser_overrides: vec![BrowserOverride {
+                desktop_file: "custom:Work".into(),
+                profile_args: None,
+                display_name: None,
+                hidden: true,
+            }],
+            ..Config::default()
+        };
+        let opened = destination(&config, &[], "work.test", "/").unwrap();
+        assert_eq!(opened.display_name, "Work");
+    }
 }

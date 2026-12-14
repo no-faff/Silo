@@ -5,5 +5,7 @@ pub mod desktop;
 pub mod browser;
 pub mod firefox;
 pub mod migrate;
+pub mod fold;
+pub mod custom;
 pub mod launcher;
 pub mod register;

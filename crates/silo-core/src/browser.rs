@@ -1,7 +1,7 @@
 use crate::config::BrowserRef;
 use crate::{desktop, firefox};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BrowserEntry {
     pub desktop_file: String,
     pub display_name: String,
@@ -331,13 +331,15 @@ pub fn with_names_and_custom(
     config: &crate::config::Config,
 ) -> Vec<BrowserEntry> {
     apply_names(&mut detected, config);
-    detected.extend(custom_entries(config));
+    let custom = custom_entries(config, &detected);
+    detected.extend(custom);
     detected
 }
 
-/// Gives entries the names chosen for them.
+/// Gives entries the names chosen for them. A custom browser keeps the name it
+/// was saved with: Edit changes that, and rewrites what refers to it.
 pub fn apply_names(entries: &mut [BrowserEntry], config: &crate::config::Config) {
-    for entry in entries {
+    for entry in entries.iter_mut().filter(|e| !e.desktop_file.starts_with("custom:")) {
         if let Some(ov) = config
             .browser_overrides
             .iter()
@@ -367,8 +369,8 @@ fn chromium_entries(de: &desktop::DesktopEntry, profiles: Vec<(String, String)>)
         .collect()
 }
 
-/// Like discover(), but applies overrides (hiding, name changes) and appends
-/// custom browsers from the config.
+/// Like discover(), but adds the custom browsers from the config and applies
+/// overrides (hiding, name changes) and the saved order to all of them.
 pub fn discover_with_config(config: &crate::config::Config) -> Vec<BrowserEntry> {
     with_config(discover(), config)
 }
@@ -378,6 +380,8 @@ pub fn with_config(
     mut entries: Vec<BrowserEntry>,
     config: &crate::config::Config,
 ) -> Vec<BrowserEntry> {
+    let custom = custom_entries(config, &entries);
+    entries.extend(custom);
     apply_names(&mut entries, config);
 
     // Remove hidden browsers
@@ -388,30 +392,38 @@ pub fn with_config(
             .any(|o| o.hidden && e.answers_to(&o.desktop_file, o.profile_args.as_deref()))
     });
 
-    // Apply custom ordering
+    // Apply custom ordering. The sort is stable, so a browser with no saved
+    // place comes after those that have one, in the order it was found or
+    // added.
     if !config.browser_order.is_empty() {
         entries.sort_by_key(|e| e.order_in(&config.browser_order));
     }
 
-    entries.extend(custom_entries(config));
-
     entries
 }
 
-/// The browsers added by hand in Settings.
-pub fn custom_entries(config: &crate::config::Config) -> Vec<BrowserEntry> {
+/// The browsers added by hand in Settings. One that starts the program of a
+/// browser in `found` the same way wears that browser's icon.
+pub fn custom_entries(config: &crate::config::Config, found: &[BrowserEntry]) -> Vec<BrowserEntry> {
+    let path = crate::launcher::path_folders();
     config
         .custom_browsers
         .iter()
-        .map(|cb| BrowserEntry {
-            desktop_file: format!("custom:{}", cb.name),
-            display_name: cb.name.clone(),
-            icon: "application-x-executable".to_string(),
-            profile_args: cb.args.clone(),
-            exec: cb.command.clone(),
-            old_args: Vec::new(),
-            default_profile: false,
-            partial: false,
+        .map(|cb| {
+            let mut entry = BrowserEntry {
+                desktop_file: format!("custom:{}", cb.name),
+                display_name: cb.name.clone(),
+                icon: "application-x-executable".to_string(),
+                profile_args: cb.args.clone(),
+                exec: cb.command.clone(),
+                old_args: Vec::new(),
+                default_profile: false,
+                partial: false,
+            };
+            if let Some(icon) = crate::fold::icon_for(&entry, found, &path) {
+                entry.icon = icon;
+            }
+            entry
         })
         .collect()
 }
@@ -810,5 +822,85 @@ mod tests {
             let de = chromium_entry(id, exec);
             assert_eq!(profile_names(&de, home), [format!("Chromium - {name}")], "{id}");
         }
+    }
+
+    fn listed(desktop: &str, name: &str, args: Option<&str>) -> BrowserEntry {
+        BrowserEntry {
+            desktop_file: desktop.into(),
+            display_name: name.into(),
+            icon: String::new(),
+            profile_args: args.map(Into::into),
+            exec: desktop.into(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        }
+    }
+
+    fn found() -> Vec<BrowserEntry> {
+        vec![listed("firefox.desktop", "Firefox", None), listed("brave.desktop", "Brave", None)]
+    }
+
+    fn with_customs(customs: &[(&str, &str)]) -> crate::config::Config {
+        crate::config::Config {
+            custom_browsers: customs
+                .iter()
+                .map(|(name, command)| crate::config::CustomBrowser {
+                    name: (*name).into(),
+                    command: (*command).into(),
+                    args: None,
+                })
+                .collect(),
+            ..crate::config::Config::default()
+        }
+    }
+
+    fn reference(desktop: &str) -> crate::config::BrowserRef {
+        crate::config::BrowserRef { desktop_file: desktop.into(), args: None }
+    }
+
+    fn names(entries: &[BrowserEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.display_name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_custom_browser_takes_its_saved_place_in_the_order() {
+        let mut config = with_customs(&[("Work", "/opt/w")]);
+        config.browser_order = vec![reference("brave.desktop"), reference("custom:Work"), reference("firefox.desktop")];
+        assert_eq!(names(&with_config(found(), &config)), ["Brave", "Work", "Firefox"]);
+    }
+
+    #[test]
+    fn a_hidden_custom_browser_is_left_out_of_the_picker() {
+        let mut config = with_customs(&[("Work", "/opt/w")]);
+        config.browser_overrides = vec![crate::config::BrowserOverride {
+            desktop_file: "custom:Work".into(),
+            profile_args: None,
+            display_name: None,
+            hidden: true,
+        }];
+        assert_eq!(names(&with_config(found(), &config)), ["Firefox", "Brave"]);
+    }
+
+    #[test]
+    fn a_custom_browser_with_no_saved_place_comes_after_the_found_ones() {
+        let mut config = with_customs(&[("A", "/a"), ("B", "/b")]);
+        config.browser_order = vec![reference("brave.desktop"), reference("firefox.desktop")];
+        assert_eq!(names(&with_config(found(), &config)), ["Brave", "Firefox", "A", "B"]);
+        config.browser_order.clear();
+        assert_eq!(names(&with_config(found(), &config)), ["Firefox", "Brave", "A", "B"]);
+    }
+
+    #[test]
+    fn a_saved_name_never_renames_a_custom_browser() {
+        let mut config = with_customs(&[("Work", "/opt/w")]);
+        config.browser_overrides = vec![crate::config::BrowserOverride {
+            desktop_file: "custom:Work".into(),
+            profile_args: None,
+            display_name: Some("Renamed".into()),
+            hidden: false,
+        }];
+        assert_eq!(names(&with_config(found(), &config)), ["Firefox", "Brave", "Work"]);
+        assert_eq!(names(&with_names_and_custom(found(), &config)), ["Firefox", "Brave", "Work"]);
     }
 }

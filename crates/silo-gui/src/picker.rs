@@ -54,18 +54,25 @@ fn load_picker_css() {
     });
 }
 
+/// What the picker is for: the link, and what is shown and saved about it.
+pub struct Link<'a> {
+    pub url: &'a str,
+    pub heading: Option<&'a str>,
+    pub hint: Option<&'a str>,
+    pub was_redirected: bool,
+    pub office_doc: Option<silo_core::url::OfficeDocType>,
+    /// The pattern a rule saved with "Always" has; the heading when `None`.
+    pub rule_pattern: Option<&'a str>,
+}
+
 /// Returns the picker window so callers can overlay dialogs on it.
 pub fn show(
     app: &adw::Application,
-    url: &str,
-    heading: Option<&str>,
-    hint: Option<&str>,
+    link: &Link,
     browsers: &[BrowserEntry],
     config: &Config,
-    was_redirected: bool,
-    office_doc: Option<silo_core::url::OfficeDocType>,
-    rule_pattern: Option<&str>,
 ) -> adw::ApplicationWindow {
+    let Link { url, heading, hint, was_redirected, office_doc, rule_pattern } = *link;
     load_picker_css();
 
     let url = url.to_string();
@@ -158,57 +165,6 @@ pub fn show(
     } else {
         rule_pattern_str.clone()
     };
-    let mut always_buttons: Vec<gtk::Button> = Vec::new();
-    let mut once_buttons: Vec<gtk::Button> = Vec::new();
-
-    for (i, entry) in browsers.iter().enumerate() {
-        let shortcut = match i {
-            0..=8 => format!("{}", i + 1),
-            9 => "0".to_string(),
-            _ => String::new(),
-        };
-
-        let row = adw::ActionRow::builder()
-            .use_markup(false)
-            .title(&entry.display_name)
-            .activatable(true)
-            .build();
-
-        let icon = gtk::Image::from_icon_name(&entry.icon);
-        icon.set_pixel_size(32);
-        row.add_prefix(&icon);
-
-        if show_buttons {
-            let always_btn = gtk::Button::builder()
-                .label("Always")
-                .css_classes(["picker-btn", "always-btn"])
-                .valign(gtk::Align::Center)
-                .tooltip_text(format!("Always open {} in {}", tooltip_target, entry.display_name))
-                .build();
-
-            let once_btn = gtk::Button::builder()
-                .label("Once")
-                .css_classes(["picker-btn", "once-btn"])
-                .valign(gtk::Align::Center)
-                .tooltip_text(format!("Open in {}", entry.display_name))
-                .build();
-
-            row.add_suffix(&always_btn);
-            row.add_suffix(&once_btn);
-            always_buttons.push(always_btn);
-            once_buttons.push(once_btn);
-        }
-
-        if !shortcut.is_empty() {
-            let shortcut_label = gtk::Label::builder()
-                .label(&shortcut)
-                .css_classes(["dim-label"])
-                .build();
-            row.add_suffix(&shortcut_label);
-        }
-
-        list_box.append(&row);
-    }
 
     let scrolled = gtk::ScrolledWindow::builder()
         .child(&list_box)
@@ -241,46 +197,6 @@ pub fn show(
         .default_height(default_h)
         .build();
 
-    // -- row activation handler (open once, no rule) --
-
-    let browsers_clone = browsers.to_vec();
-    let url_clone = url.clone();
-    let window_ref = window.clone();
-
-    list_box.connect_row_activated(move |_, row| {
-        let index = row.index() as usize;
-        if let Some(entry) = browsers_clone.get(index) {
-            save_window_size(&window_ref);
-
-            if let Err(e) = silo_core::launcher::launch(entry, &url_clone) {
-                show_launch_error(&window_ref, &e);
-                return;
-            }
-
-            window_ref.close();
-        }
-    });
-
-    // -- wire up "Once" buttons --
-
-    for (i, btn) in once_buttons.into_iter().enumerate() {
-        let entry = browsers[i].clone();
-        let url_for_btn = url.clone();
-        let win_for_btn = window.clone();
-
-        btn.connect_clicked(move |_| {
-            save_window_size(&win_for_btn);
-
-            if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                show_launch_error(&win_for_btn, &e);
-                return;
-            }
-            win_for_btn.close();
-        });
-    }
-
-    // -- wire up "Always" buttons --
-
     // The browser and link chosen with "Always" while Silo could not save the
     // rule. They wait for the message to be closed, and open once, whichever
     // way the picker goes: a second link destroys it without a response.
@@ -297,53 +213,42 @@ pub fn show(
                 && let Some(app) = gtk::gio::Application::default()
                     .and_then(|a| a.downcast::<adw::Application>().ok())
             {
-                crate::app::show_error_dialog(&app, "Failed to open browser", &e);
+                crate::app::show_launch_failure(&app, &entry, &e);
             }
         });
     }
 
-    for (i, btn) in always_buttons.into_iter().enumerate() {
-        let entry = browsers[i].clone();
-        let url_for_btn = url.clone();
-        let pattern_for_btn = rule_pattern_str.clone();
-        let win_for_btn = window.clone();
-        let waiting = waiting.clone();
+    let list = Rc::new(PickerList {
+        list_box: list_box.clone(),
+        scrolled: scrolled.clone(),
+        entries: RefCell::new(browsers.to_vec()),
+        url: url.clone(),
+        pattern: rule_pattern_str.clone(),
+        show_buttons,
+        tooltip_target,
+        waiting,
+    });
+    fill_rows(&list, &window);
 
-        btn.connect_clicked(move |_| {
-            // a message about the last choice is still on screen
-            if waiting.borrow().is_some() {
+    // -- row activation handler (open once, no rule) --
+
+    {
+        let list = Rc::downgrade(&list);
+        let window_ref = window.clone();
+        list_box.connect_row_activated(move |_, row| {
+            let Some(list) = list.upgrade() else {
                 return;
+            };
+            if let Some(entry) = list.entry(row.index() as usize) {
+                open_once(&window_ref, &list.url, &entry);
             }
-            // Save the rule first and say if it could not be: the browser
-            // opening takes the picker's focus, and the picker closes with it.
-            if let Err(e) = save_rule(&pattern_for_btn, &entry, &win_for_btn) {
-                *waiting.borrow_mut() = Some((entry.clone(), url_for_btn.clone()));
-                let waiting = waiting.clone();
-                let win = win_for_btn.clone();
-                crate::app::show_save_error(Some(win_for_btn.upcast_ref()), &e, move || {
-                    let Some((entry, url)) = waiting.borrow_mut().take() else {
-                        return;
-                    };
-                    match silo_core::launcher::launch(&entry, &url) {
-                        Ok(()) => win.close(),
-                        Err(e) => show_launch_error(&win, &e),
-                    }
-                });
-                return;
-            }
-            if let Err(e) = silo_core::launcher::launch(&entry, &url_for_btn) {
-                show_launch_error(&win_for_btn, &e);
-                return;
-            }
-            win_for_btn.close();
         });
     }
 
     // -- keyboard shortcuts: 1-9, 0, Escape --
 
     let key_controller = gtk::EventControllerKey::new();
-    let browsers_for_keys = browsers.to_vec();
-    let url_for_keys = url.clone();
+    let list_for_keys = Rc::downgrade(&list);
     let window_for_keys = window.clone();
 
     key_controller.connect_key_pressed(move |_, keyval, _, _| {
@@ -367,22 +272,28 @@ pub fn show(
         };
 
         if let Some(i) = index
-            && let Some(entry) = browsers_for_keys.get(i) {
-                save_window_size(&window_for_keys);
-
-                if let Err(e) = silo_core::launcher::launch(entry, &url_for_keys) {
-                    show_launch_error(&window_for_keys, &e);
-                    return gtk::glib::Propagation::Stop;
-                }
-
-                window_for_keys.close();
-                return gtk::glib::Propagation::Stop;
-            }
+            && let Some(list) = list_for_keys.upgrade()
+            && let Some(entry) = list.entry(i)
+        {
+            open_once(&window_for_keys, &list.url, &entry);
+            return gtk::glib::Propagation::Stop;
+        }
 
         gtk::glib::Propagation::Proceed
     });
 
     window.add_controller(key_controller);
+
+    // The window keeps the list alive. Every handler holds it weakly, so with
+    // no owner the rows and the number keys would do nothing.
+    {
+        let owned = list.clone();
+        window.connect_unrealize(move |_| {
+            let _ = &owned;
+        });
+    }
+
+    watch_config(&list, &window);
 
     // modal so it takes focus even when settings is open behind
     window.set_modal(true);
@@ -401,14 +312,29 @@ pub fn show(
     {
         let window_for_focus = window.clone();
         let had_focus = std::cell::Cell::new(false);
+        let closing = Rc::new(std::cell::Cell::new(false));
         toplevel.connect_notify_local(Some("state"), move |toplevel, _| {
             let focused = toplevel
                 .state()
                 .contains(gtk::gdk::ToplevelState::FOCUSED);
             if focused {
                 had_focus.set(true);
-            } else if had_focus.get() {
-                window_for_focus.close();
+            } else if had_focus.get() && !closing.replace(true) {
+                // GTK emits this change from inside its handling of the
+                // compositor's configure event and keeps using the window's
+                // surface once the handler returns. Closing the window here
+                // destroys that surface under GTK and Silo crashes, so the
+                // close waits until GTK has finished, and happens only if the
+                // window still has no focus by then.
+                let window = window_for_focus.clone();
+                let toplevel = toplevel.clone();
+                let closing = closing.clone();
+                gtk::glib::idle_add_local_once(move || {
+                    closing.set(false);
+                    if !toplevel.state().contains(gtk::gdk::ToplevelState::FOCUSED) {
+                        window.close();
+                    }
+                });
             }
         });
     }
@@ -417,13 +343,271 @@ pub fn show(
 }
 
 /// Says the browser did not start, over the picker, which stays open.
-fn show_launch_error(window: &adw::ApplicationWindow, error: &str) {
-    let dialog = adw::AlertDialog::builder()
-        .heading("Failed to open browser")
-        .body(error)
-        .build();
-    dialog.add_responses(&[("close", "Dismiss")]);
-    dialog.present(Some(window));
+fn show_launch_error(
+    window: &adw::ApplicationWindow,
+    entry: &BrowserEntry,
+    error: &silo_core::launcher::LaunchError,
+) {
+    crate::app::launch_failure_dialog(entry, error, || {}).present(Some(window));
+}
+
+/// What the picker's rows are built from and what their handlers act on. A
+/// handler reads its entry from `entries` when it runs, so after the list is
+/// rebuilt a row and the entry behind it cannot disagree.
+struct PickerList {
+    list_box: gtk::ListBox,
+    scrolled: gtk::ScrolledWindow,
+    entries: RefCell<Vec<BrowserEntry>>,
+    url: String,
+    pattern: String,
+    show_buttons: bool,
+    tooltip_target: String,
+    /// See the unrealize handler in `show`: shared with the "Always" buttons.
+    waiting: Rc<RefCell<Option<(BrowserEntry, String)>>>,
+}
+
+impl PickerList {
+    fn entry(&self, index: usize) -> Option<BrowserEntry> {
+        self.entries.borrow().get(index).cloned()
+    }
+}
+
+/// Opens the link in `entry` without saving a rule, then closes the picker, or
+/// says why the browser did not start and keeps the picker.
+fn open_once(window: &adw::ApplicationWindow, url: &str, entry: &BrowserEntry) {
+    save_window_size(window);
+    if let Err(e) = silo_core::launcher::launch(entry, url) {
+        show_launch_error(window, entry, &e);
+        return;
+    }
+    window.close();
+}
+
+/// Adds a row to the list for each entry in `list.entries`, with the "Always"
+/// and "Once" buttons where the link has a rule pattern.
+fn fill_rows(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
+    let entries = list.entries.borrow().clone();
+    for (i, entry) in entries.iter().enumerate() {
+        let shortcut = match i {
+            0..=8 => format!("{}", i + 1),
+            9 => "0".to_string(),
+            _ => String::new(),
+        };
+
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(&entry.display_name)
+            .activatable(true)
+            .build();
+
+        let icon = crate::app::browser_icon(&entry.icon, 32);
+        row.add_prefix(&icon);
+
+        if list.show_buttons {
+            let always_btn = gtk::Button::builder()
+                .label("Always")
+                .css_classes(["picker-btn", "always-btn"])
+                .valign(gtk::Align::Center)
+                .tooltip_text(format!(
+                    "Always open {} in {}",
+                    list.tooltip_target, entry.display_name
+                ))
+                .build();
+
+            let once_btn = gtk::Button::builder()
+                .label("Once")
+                .css_classes(["picker-btn", "once-btn"])
+                .valign(gtk::Align::Center)
+                .tooltip_text(format!("Open in {}", entry.display_name))
+                .build();
+
+            row.add_suffix(&always_btn);
+            row.add_suffix(&once_btn);
+
+            {
+                let weak = Rc::downgrade(list);
+                let win = window.clone();
+                once_btn.connect_clicked(move |_| {
+                    let Some(list) = weak.upgrade() else {
+                        return;
+                    };
+                    if let Some(entry) = list.entry(i) {
+                        open_once(&win, &list.url, &entry);
+                    }
+                });
+            }
+
+            {
+                let weak = Rc::downgrade(list);
+                let win = window.clone();
+                always_btn.connect_clicked(move |_| {
+                    let Some(list) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(entry) = list.entry(i) else {
+                        return;
+                    };
+                    always_open(&win, &list, &entry);
+                });
+            }
+        }
+
+        if !shortcut.is_empty() {
+            let shortcut_label = gtk::Label::builder()
+                .label(&shortcut)
+                .css_classes(["dim-label"])
+                .build();
+            row.add_suffix(&shortcut_label);
+        }
+
+        list.list_box.append(&row);
+    }
+}
+
+/// Saves a rule sending the link's pattern to `entry` and opens the link. If
+/// the rule cannot be saved, says so first, and opens the link once the
+/// message is closed.
+fn always_open(window: &adw::ApplicationWindow, list: &PickerList, entry: &BrowserEntry) {
+    // a message about the last choice is still on screen
+    if list.waiting.borrow().is_some() {
+        return;
+    }
+    // Save the rule first and say if it could not be: the browser
+    // opening takes the picker's focus, and the picker closes with it.
+    if let Err(e) = save_rule(&list.pattern, entry, window) {
+        *list.waiting.borrow_mut() = Some((entry.clone(), list.url.clone()));
+        let waiting = list.waiting.clone();
+        let win = window.clone();
+        crate::app::show_save_error(Some(window.upcast_ref()), &e, move || {
+            let Some((entry, url)) = waiting.borrow_mut().take() else {
+                return;
+            };
+            match silo_core::launcher::launch(&entry, &url) {
+                Ok(()) => win.close(),
+                Err(e) => show_launch_error(&win, &entry, &e),
+            }
+        });
+        return;
+    }
+    if let Err(e) = silo_core::launcher::launch(entry, &list.url) {
+        show_launch_error(window, entry, &e);
+        return;
+    }
+    window.close();
+}
+
+/// Rebuilds the rows from the saved settings whenever the settings file
+/// changes, so a browser corrected, hidden, renamed, moved or deleted in
+/// Settings while the picker is open is the one the picker opens. A save
+/// usually writes the file in several steps, so the rows are rebuilt once,
+/// shortly after the last of them. The monitor and the pending rebuild stop
+/// when the picker closes.
+fn watch_config(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
+    let file = gtk::gio::File::for_path(config::config_path());
+    let Ok(monitor) = file.monitor_file(
+        gtk::gio::FileMonitorFlags::NONE,
+        gtk::gio::Cancellable::NONE,
+    ) else {
+        return;
+    };
+
+    let pending: Rc<RefCell<Option<gtk::glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let pending = pending.clone();
+        let list = Rc::downgrade(list);
+        let window = window.downgrade();
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(id) = pending.borrow_mut().take() {
+                id.remove();
+            }
+            let fired = pending.clone();
+            let list = list.clone();
+            let window = window.clone();
+            let id = gtk::glib::timeout_add_local_once(
+                std::time::Duration::from_millis(150),
+                move || {
+                    // the source is finished: nothing is left to remove
+                    fired.borrow_mut().take();
+                    if let (Some(list), Some(window)) = (list.upgrade(), window.upgrade()) {
+                        refresh(&list, &window);
+                    }
+                },
+            );
+            *pending.borrow_mut() = Some(id);
+        });
+    }
+
+    window.connect_unrealize(move |_| {
+        if let Some(id) = pending.borrow_mut().take() {
+            id.remove();
+        }
+        monitor.cancel();
+    });
+}
+
+/// Shows the browsers as the saved settings now list them, if that differs
+/// from what the picker shows. A file that cannot be read as settings leaves
+/// the picker as it is. The highlighted row stays on its browser, or goes to
+/// the row now in its place; the scroll position stays, and so does keyboard
+/// focus on a row. When no browser is left the picker closes and Silo says so,
+/// as it does for a link that arrives when there is none.
+fn refresh(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
+    if config::problem().is_some() {
+        return;
+    }
+    let (_, fresh) = crate::app::load_config_and_browsers();
+    if *list.entries.borrow() == fresh {
+        return;
+    }
+
+    if fresh.is_empty() {
+        if let Some(app) = window.application().and_downcast::<adw::Application>() {
+            crate::app::show_error_dialog(&app, "No browsers found", "Install a browser and try again.");
+        }
+        window.close();
+        return;
+    }
+
+    let selected = list.list_box.selected_row().map(|row| row.index() as usize);
+    let focus_in_list = GtkWindowExt::focus(window)
+        .is_some_and(|w| w == list.list_box || w.is_ancestor(&list.list_box));
+    let adjustment = list.scrolled.vadjustment();
+    let scroll = adjustment.value();
+
+    let highlight = highlight_after(&list.entries.borrow(), selected, &fresh);
+    *list.entries.borrow_mut() = fresh;
+    list.list_box.remove_all();
+    fill_rows(list, window);
+
+    if let Some(row) = highlight.and_then(|i| list.list_box.row_at_index(i as i32)) {
+        list.list_box.select_row(Some(&row));
+        if focus_in_list {
+            row.grab_focus();
+        }
+    }
+    // the new rows have no size until they are laid out
+    gtk::glib::idle_add_local_once(move || adjustment.set_value(scroll));
+}
+
+/// The row to highlight when the list shown changes from `old` to `new` and
+/// `selected` was highlighted in `old`: the same browser if it is still
+/// listed, otherwise the row at the same place (the last row if the list got
+/// shorter). `None` when nothing was highlighted or `new` is empty.
+fn highlight_after(
+    old: &[BrowserEntry],
+    selected: Option<usize>,
+    new: &[BrowserEntry],
+) -> Option<usize> {
+    if new.is_empty() {
+        return None;
+    }
+    let last = new.len() - 1;
+    let selected = selected?;
+    let same = old.get(selected).and_then(|chosen| {
+        new.iter()
+            .position(|entry| entry.answers_to(&chosen.desktop_file, chosen.profile_args.as_deref()))
+    });
+    Some(same.unwrap_or(selected.min(last)))
 }
 
 fn save_window_size(window: &adw::ApplicationWindow) {
@@ -494,5 +678,87 @@ mod tests {
         assert!(!focus_follows_mouse(env(&gnome)));
         let empty = [("HYPRLAND_INSTANCE_SIGNATURE", ""), ("SWAYSOCK", "")];
         assert!(!focus_follows_mouse(env(&empty)));
+    }
+
+    fn listed(desktop_file: &str, profile_args: Option<&str>, exec: &str) -> BrowserEntry {
+        BrowserEntry {
+            desktop_file: desktop_file.to_string(),
+            display_name: desktop_file.to_string(),
+            icon: String::new(),
+            profile_args: profile_args.map(String::from),
+            exec: exec.to_string(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        }
+    }
+
+    fn browsers(names: &[&str]) -> Vec<BrowserEntry> {
+        names.iter().map(|n| listed(n, None, n)).collect()
+    }
+
+    #[test]
+    fn the_highlight_stays_on_the_same_browser_when_the_order_changes() {
+        let old = browsers(&["a", "b", "c"]);
+        let new = browsers(&["c", "a", "b"]);
+        assert_eq!(highlight_after(&old, Some(1), &new), Some(2));
+    }
+
+    #[test]
+    fn the_highlight_tells_profiles_of_one_browser_apart() {
+        let old = vec![listed("ff", Some("-P one"), "ff"), listed("ff", Some("-P two"), "ff")];
+        let new = vec![listed("ff", Some("-P two"), "ff"), listed("ff", Some("-P one"), "ff")];
+        assert_eq!(highlight_after(&old, Some(0), &new), Some(1));
+    }
+
+    #[test]
+    fn the_highlight_stays_on_a_browser_whose_command_was_corrected() {
+        let old = vec![listed("custom:Work", None, "/nonexistent/browser"), listed("b", None, "b")];
+        let new = vec![listed("a", None, "a"), listed("custom:Work", None, "/bin/true")];
+        assert_eq!(highlight_after(&old, Some(0), &new), Some(1));
+    }
+
+    #[test]
+    fn the_highlight_goes_to_the_same_place_when_its_browser_is_gone() {
+        let old = browsers(&["a", "b", "c", "d"]);
+        let new = browsers(&["a", "c", "d"]);
+        assert_eq!(highlight_after(&old, Some(1), &new), Some(1));
+    }
+
+    #[test]
+    fn the_highlight_goes_to_the_last_row_when_the_list_got_shorter() {
+        let old = browsers(&["a", "b", "c", "d"]);
+        let new = browsers(&["a", "b"]);
+        assert_eq!(highlight_after(&old, Some(3), &new), Some(1));
+    }
+
+    #[test]
+    fn nothing_is_highlighted_when_nothing_was_or_nothing_is_left() {
+        let old = browsers(&["a", "b"]);
+        assert_eq!(highlight_after(&old, None, &old), None);
+        assert_eq!(highlight_after(&old, Some(1), &[]), None);
+    }
+
+    #[test]
+    fn a_selection_past_the_old_list_is_treated_as_the_last_row() {
+        let old = browsers(&["a", "b"]);
+        let new = browsers(&["x", "y", "z"]);
+        assert_eq!(highlight_after(&old, Some(5), &new), Some(2));
+    }
+
+    #[test]
+    fn two_lists_show_the_same_only_when_every_part_of_every_entry_is_the_same() {
+        let base = browsers(&["a", "b"]);
+        assert!(base == base.clone());
+        let mut corrected = base.clone();
+        corrected[1].exec = "other".to_string();
+        assert!(base != corrected);
+        let mut renamed = base.clone();
+        renamed[0].display_name = "Renamed".to_string();
+        assert!(base != renamed);
+        let mut reicon = base.clone();
+        reicon[0].icon = "other-icon".to_string();
+        assert!(base != reicon);
+        assert!(base != base[..1].to_vec());
     }
 }

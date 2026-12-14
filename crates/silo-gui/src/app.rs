@@ -152,6 +152,7 @@ fn handle_url(app: &adw::Application, url: &str) {
     {
         if let Err(e) = silo_core::launcher::launch(&entry, launch_url) {
             eprintln!("silo: {e}");
+            show_launch_failure(app, &entry, &e);
         }
         return;
     }
@@ -166,32 +167,96 @@ fn handle_url(app: &adw::Application, url: &str) {
     if browsers.len() == 1 {
         if let Err(e) = silo_core::launcher::launch(&browsers[0], launch_url) {
             eprintln!("silo: {e}");
+            show_launch_failure(app, &browsers[0], &e);
         }
         return;
     }
 
-    crate::picker::show(app, launch_url, heading.as_deref(), hint.as_deref(), &browsers, &config, processed.was_redirected, processed.office_doc, rule_pattern.as_deref());
+    let link = crate::picker::Link {
+        url: launch_url,
+        heading: heading.as_deref(),
+        hint: hint.as_deref(),
+        was_redirected: processed.was_redirected,
+        office_doc: processed.office_doc,
+        rule_pattern: rule_pattern.as_deref(),
+    };
+    crate::picker::show(app, &link, &browsers, &config);
 }
 
 pub fn show_error_dialog(app: &adw::Application, heading: &str, body: &str) {
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("Silo")
-        .default_width(360)
-        .default_height(200)
-        .build();
-    window.present();
-
     let dialog = adw::AlertDialog::builder()
         .heading(heading)
         .body(body)
         .build();
     dialog.add_responses(&[("close", "Dismiss")]);
-    let window_ref = window.clone();
+    present_alone(app, &dialog);
+}
+
+/// Shows `dialog` as a window of its own, sized to it, and keeps Silo running
+/// until it has been answered. Handlers connected before this call run before
+/// the hold is dropped.
+fn present_alone(app: &adw::Application, dialog: &adw::AlertDialog) {
+    let hold = std::cell::RefCell::new(Some(app.hold()));
     dialog.connect_response(None, move |_, _| {
-        window_ref.close();
+        hold.borrow_mut().take();
     });
-    dialog.present(Some(&window));
+    dialog.present(None::<&gtk::Widget>);
+}
+
+/// The message for a browser that did not start. A custom browser's message
+/// says what is wrong with it and has a button that opens its edit dialog in
+/// Settings. `on_done` runs when the message is answered.
+pub fn launch_failure_dialog(
+    entry: &BrowserEntry,
+    error: &silo_core::launcher::LaunchError,
+    on_done: impl Fn() + 'static,
+) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::builder().heading("Failed to open browser").build();
+    let Some(saved_as) = entry.desktop_file.strip_prefix("custom:") else {
+        dialog.set_body(&error.to_string());
+        dialog.add_responses(&[("close", "Dismiss")]);
+        dialog.connect_response(None, move |_, _| on_done());
+        return dialog;
+    };
+
+    let body = silo_core::launcher::failure_text(entry, error).unwrap_or_else(|| error.to_string());
+    dialog.set_body(&body);
+    dialog.add_responses(&[("close", "Dismiss"), ("settings", "Open Settings")]);
+    dialog.set_response_appearance("settings", adw::ResponseAppearance::Suggested);
+
+    let saved_as = saved_as.to_string();
+    let (command, args) = (entry.exec.clone(), entry.profile_args.clone());
+    dialog.connect_response(None, move |_, response| {
+        if response == "settings"
+            && let Some(app) = gio::Application::default().and_downcast::<adw::Application>()
+        {
+            crate::settings::edit_custom_browser(&app, &saved_as, &command, args.as_deref());
+        }
+        on_done();
+    });
+    dialog
+}
+
+/// The image for a browser's icon: a theme icon name, or, when the desktop
+/// entry gives a file path, the image in that file.
+pub fn browser_icon(icon: &str, pixel_size: i32) -> gtk::Image {
+    let image = if icon.starts_with('/') {
+        gtk::Image::from_gicon(&gio::FileIcon::new(&gio::File::for_path(icon)))
+    } else {
+        gtk::Image::from_icon_name(icon)
+    };
+    image.set_pixel_size(pixel_size);
+    image
+}
+
+/// Says a browser did not start, in a window of its own: for a link that a
+/// rule, the fallback or the only browser opens without the picker.
+pub fn show_launch_failure(
+    app: &adw::Application,
+    entry: &BrowserEntry,
+    error: &silo_core::launcher::LaunchError,
+) {
+    present_alone(app, &launch_failure_dialog(entry, error, || {}));
 }
 
 /// Saves the config, and says whether it was saved. If it was not, says so in
