@@ -45,7 +45,8 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
         // is also looked for in the domain as a person reads it
         let (unicode_domain, _) = idna::domain_to_unicode(&domain);
         return format!("{domain}{path}").contains(text)
-            || format!("{unicode_domain}{path}").contains(text);    }
+            || format!("{unicode_domain}{path}").contains(text);
+    }
 
     match pattern.find('/') {
         None => {
@@ -267,7 +268,14 @@ fn stand_in_links(pattern: &str) -> Vec<(String, String)> {
             Some(at) => (text[..at].to_string(), text[at..].to_string()),
             None => (text.to_string(), "/".to_string()),
         };
-        return vec![(String::new(), text.to_string()), in_domain];
+        let (domain, path) = in_domain;
+        // a rule for the domain's subdomains or its www form catches it too
+        return vec![
+            (String::new(), text.to_string()),
+            (format!("x.{domain}"), path.clone()),
+            (format!("www.{domain}"), path.clone()),
+            (domain, path),
+        ];
     }
     let (domain, path) = match pattern.find('/') {
         Some(idx) => (&pattern[..idx], &pattern[idx..]),
@@ -316,21 +324,89 @@ pub fn matches_filter(pattern: &str, browser_line: &str, filter: &str) -> bool {
 }
 
 /// Cleans what was typed into the rule dialog's pattern field: surrounding
-/// spaces and a leading `https://` or `http://` come off, and a `contains:`
-/// rule is saved with its prefix in lower case and its text trimmed, keeping
-/// the capitals the person typed.
+/// spaces and a leading `https://` or `http://` come off. A `contains:` rule
+/// is saved with its prefix in lower case, keeping the capitals the person
+/// typed, and with its text reduced to what the rule looks at, so a pasted
+/// address `contains:https://foo.com:8080/x?q=1` is saved as
+/// `contains:foo.com/x`.
 pub fn clean_pattern(raw: &str) -> String {
     let raw = raw.trim();
-    let pattern = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
+    let pattern = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| {
+            raw.get(..scheme.len())
+                .filter(|start| start.eq_ignore_ascii_case(scheme))
+                .map(|_| &raw[scheme.len()..])
+        })
         .unwrap_or(raw);
     match pattern.get(..CONTAINS.len()) {
         Some(prefix) if prefix.eq_ignore_ascii_case(CONTAINS) => {
-            format!("{CONTAINS}{}", pattern[CONTAINS.len()..].trim())
+            format!("{CONTAINS}{}", address_text(&pattern[CONTAINS.len()..]))
         }
         _ => pattern.to_string(),
     }
+}
+
+/// What the rule dialog saves for what was typed, and the line it shows when
+/// that cannot match any link. Add and Save wait for text and for no line.
+pub fn checked_pattern(typed: &str) -> (String, Option<String>) {
+    let pattern = clean_pattern(typed);
+    let problem = pattern_problem(&pattern);
+    (pattern, problem)
+}
+
+/// The text of a `contains:` rule as the rule reads a link: without a scheme,
+/// a port, a query or a fragment, and with percent-escapes decoded. Text that
+/// is not a pasted address keeps its `?` and `#`, and is left as typed when
+/// decoding it would leave another escape to decode on the next save.
+fn address_text(typed: &str) -> String {
+    let typed = typed.trim();
+    let (after_scheme, had_scheme) = match typed.find("://") {
+        Some(at) if is_scheme(&typed[..at]) => (&typed[at + 3..], true),
+        _ => (typed, false),
+    };
+    // a ? or # ends an address after its host or path; elsewhere it is a
+    // character of the text, as in C# or what?
+    let ends_at = after_scheme.find(['?', '#']).filter(|&at| {
+        had_scheme || after_scheme[..at].contains(['/', '.'])
+    });
+    let address = ends_at.map_or(after_scheme, |at| &after_scheme[..at]);
+    let (host, path) = match address.find('/') {
+        Some(at) => address.split_at(at),
+        None => (address, ""),
+    };
+    // a trailing :digits is a port only on a host: after a scheme, or on
+    // localhost or a name with a dot, and not in text such as time:12
+    let host = match host.rsplit_once(':') {
+        Some((name, port))
+            if (had_scheme || name == "localhost" || name.contains('.'))
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name
+        }
+        _ => host,
+    };
+    let address = format!("{host}{path}");
+    let decoded = decode_percent(&address);
+    let keep_typed = has_escape(&decoded) || (decoded.contains('\u{FFFD}') && !address.contains('\u{FFFD}'));
+    if keep_typed { address } else { decoded }.trim().to_string()
+}
+
+/// Whether the text holds a percent-escape other than an encoded /, ? or #.
+fn has_escape(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(3).any(|w| {
+        w[0] == b'%'
+            && w[1].is_ascii_hexdigit()
+            && w[2].is_ascii_hexdigit()
+            && !matches!(&w[1..], b"2f" | b"2F" | b"3f" | b"3F" | b"23")
+    })
+}
+
+fn is_scheme(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic())
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 const CONTAINS: &str = "contains:";
@@ -1226,6 +1302,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_contains_rule_goes_ahead_of_a_subdomain_or_www_rule_that_would_catch_it() {
+        let mut rules = vec![rule("*.github.com"), rule("a.com")];
+        put_rule(&mut rules, None, rule("contains:github.com/gist"));
+        assert_eq!(patterns(&rules), ["contains:github.com/gist", "*.github.com", "a.com"]);
+
+        let mut rules = vec![rule("www.github.com"), rule("a.com")];
+        put_rule(&mut rules, None, rule("contains:github.com/gist"));
+        assert_eq!(patterns(&rules), ["contains:github.com/gist", "www.github.com", "a.com"]);
+    }
+
+    #[test]
     fn the_same_contains_text_twice_is_one_rule() {
         let mut rules = vec![rule("contains:foo"), rule("a.com")];
         put_rule(&mut rules, None, exception_rule("contains:foo"));
@@ -1298,6 +1385,98 @@ mod tests {
     }
 
     #[test]
+    fn clean_pattern_reduces_a_pasted_address_after_contains_to_what_is_matched() {
+        for (typed, saved) in [
+            ("contains:https://foo.com:8080/x?q=1", "contains:foo.com/x"),
+            ("contains:http://foo.com/x#top", "contains:foo.com/x"),
+            ("contains:HTTPS://Foo.com/X", "contains:Foo.com/X"),
+            ("contains:foo.com:8080", "contains:foo.com"),
+            ("contains:foo.com:8080/a", "contains:foo.com/a"),
+            ("contains:foo.com?q=foo", "contains:foo.com"),
+            ("contains:a.b/c?q=1#x", "contains:a.b/c"),
+            // a ? or # in text that is not an address is part of the text
+            ("contains:C#/docs", "contains:C#/docs"),
+            ("contains:what?", "contains:what?"),
+            ("contains:a#b", "contains:a#b"),
+            ("contains:search?q=foo", "contains:search?q=foo"),
+            // an escape left after decoding stays as typed, so saving again
+            // changes nothing
+            ("contains:a%2520b", "contains:a%2520b"),
+            ("contains:%FF", "contains:%FF"),
+            ("contains:time:12", "contains:time:12"),
+            ("contains:Category:2024", "contains:Category:2024"),
+            ("contains:localhost:8080/x", "contains:localhost/x"),
+            ("contains:%2541", "contains:%2541"),
+            ("contains:my%20docs", "contains:my docs"),
+            ("contains:caf%C3%A9", "contains:café"),
+            ("contains:%C3%89cole", "contains:École"),
+            ("  Contains:  https://foo.com/x  ", "contains:foo.com/x"),
+            ("contains:ftp://foo.com", "contains:foo.com"),
+            ("contains:a%2fb", "contains:a%2fb"),
+            // not an address: kept as typed
+            ("contains:foo", "contains:foo"),
+            ("contains:v:8080x", "contains:v:8080x"),
+            ("contains:/a:80/b", "contains:/a:80/b"),
+            ("contains:a:b/c", "contains:a:b/c"),
+        ] {
+            assert_eq!(clean_pattern(typed), saved, "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_address_after_contains_that_leaves_no_text_is_the_empty_line() {
+        for typed in ["contains:https://", "contains:https://?q=1", "contains:https://#x"] {
+            let saved = clean_pattern(typed);
+            assert_eq!(saved, "contains:", "{typed}");
+            assert!(pattern_problem(&saved).unwrap().starts_with("Type the text"));
+        }
+    }
+
+    #[test]
+    fn a_cleaned_pattern_matches_the_link_it_was_pasted_from() {
+        for url in [
+            "https://foo.com:8080/x?q=1",
+            "http://foo.com/x#top",
+            "https://example.org/my%20docs/caf%C3%A9",
+        ] {
+            let saved = clean_pattern(&format!("contains:{url}"));
+            assert!(link_matches(url, &saved), "{saved} did not match {url}");
+            assert_eq!(pattern_problem(&saved), None, "{saved}");
+        }
+    }
+
+    #[test]
+    fn what_the_dialog_checks_is_what_it_saves() {
+        for typed in [
+            "contains:https://foo.com:8080/x?q=1",
+            "Contains: Foo ",
+            "contains:my%20docs",
+            "HTTPS://Github.com/gist",
+            "  http://x.com/p ",
+            "*foo*",
+            "ext:.pdf",
+            "contains:*",
+            "contains:%2a",
+            "contains:a%2520b",
+            "contains:%2541",
+            "contains:C#/docs",
+            "contains:foo.com/x?a=%2541",
+            "",
+        ] {
+            let (saved, problem) = checked_pattern(typed);
+            // saving the rule again, as an edit does, changes nothing and
+            // finds the same problem
+            assert_eq!(checked_pattern(&saved), (saved.clone(), problem), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn clean_pattern_takes_off_a_scheme_in_any_case() {
+        assert_eq!(clean_pattern("HTTPS://Github.com/gist"), "Github.com/gist");
+        assert_eq!(clean_pattern("Http://x.com"), "x.com");
+    }
+
+    #[test]
     fn clean_pattern_leaves_the_other_forms_as_they_were() {
         for raw in [
             "https://github.com/",
@@ -1306,7 +1485,6 @@ mod tests {
             "ext:html",
             "github.com/gist/*",
             "github.com",
-            "HTTPS://Github.com",
             "*foo*",
             "",
             "   ",

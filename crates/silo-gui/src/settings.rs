@@ -336,8 +336,7 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
         let dialog = dialog.clone();
         let problem = problem.clone();
         move |row: &adw::EntryRow| {
-            let pattern = silo_core::rule::clean_pattern(&row.text());
-            let line = silo_core::rule::pattern_problem(&pattern);
+            let (pattern, line) = silo_core::rule::checked_pattern(&row.text());
             problem.set_label(line.as_deref().unwrap_or(""));
             problem.set_visible(line.is_some());
             dialog.set_response_enabled(save_id, !pattern.is_empty() && line.is_none());
@@ -357,8 +356,8 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
             return;
         }
 
-        let pattern = silo_core::rule::clean_pattern(&pattern_ref.text());
-        if pattern.is_empty() || silo_core::rule::pattern_problem(&pattern).is_some() {
+        let (pattern, problem) = silo_core::rule::checked_pattern(&pattern_ref.text());
+        if pattern.is_empty() || problem.is_some() {
             return;
         }
 
