@@ -42,8 +42,8 @@
 ### Fixed
 
 - Pressing Escape in the Add or Edit rule dialog, or in the Add or Edit
-  custom browser dialog, closes it without saving. It saved whatever was
-  filled in.
+  custom browser dialog, closes it without saving. Escape had saved
+  whatever was typed.
 
 ## 1.3.1
 
