@@ -45,7 +45,7 @@ your chosen browser next time with no popup.
 | | Silo | Junction | Linkquisition | Linklever | BrowserPicker (Win) |
 |-|------|----------|---------------|-----------|---------------------|
 | Profile auto-detection | All Chromium + Firefox | No | No | Yes | Chrome/Edge/Firefox |
-| Rules | Domain, path, wildcards, exceptions | No | Domain, site, regex | Yes | Hostname, prefix, regex, contains |
+| Rules | Domain, path, wildcards, contains, exceptions | No | Domain, site, regex | Yes | Hostname, prefix, regex, contains |
 | Redirect unwrapping | SafeLinks + Google, nested | No | Plugin | No | Yes |
 | Fallback browser | Yes | No | No | Yes | Yes |
 | Config export/import | Yes | No | No | No | Yes |
@@ -107,6 +107,23 @@ Patterns can be a plain domain like `github.com` or include a path
 like `github.com/no-faff`. A path pattern matches anything underneath
 it, so `github.com/no-faff` matches `github.com/no-faff/silo` but
 not `github.com/other`. Wildcards work too: `*.corp.com`.
+
+A pattern can also be a word: `contains:foo` matches every link with
+foo in its domain or path, so `contains:corp` matches `corp.com`,
+`intranet.corp.net/wiki` and `github.com/corp-tools`. Capitals don't
+matter, and neither does anything after a `?`: a link that only has
+the word in its query, such as `example.com/?q=foo`, doesn't match.
+If you paste an address after `contains:`, Silo keeps the domain and
+path: `contains:https://foo.com:8080/x?q=1` is saved as
+`contains:foo.com/x`.
+
+`ext:pdf` matches every link whose path ends in `.pdf`, which is how
+files you open from a file manager are matched.
+
+When more than one rule matches a link, the one nearest the top of the
+list is used. Move rules up and down with the arrows on the Rules tab.
+A rule you add goes below the others unless Silo can tell that one
+above would catch its links first. The arrows move it from there.
 
 Exception rules let you force the picker for a specific domain, even
 if you have a fallback browser set. Useful for domains where you
@@ -170,7 +187,7 @@ Launch `silo` with no URL to open settings.
 - **Browsers:** All detected browsers and profiles, with toggles to
   hide any you don't use. Add custom browsers for anything not detected
   automatically
-- **Rules:** Domain and path rules, the "When no rule matches" fallback
+- **Rules:** Domain, path and word rules, the "When no rule matches" fallback
   setting, a suspend toggle to temporarily bypass all rules and config
   export/import
 - **Open:** Paste a URL and open it directly in any browser. Shows
