@@ -46,8 +46,8 @@ fn build_rules_group(
     window: &adw::PreferencesWindow,
 ) -> (adw::PreferencesGroup, RulesList) {
     let rules_group = adw::PreferencesGroup::builder()
-        .title("Domain rules")
-        .description("Links matching these rules skip the picker and open in the assigned browser.")
+        .title("Link rules")
+        .description("Links matching these rules skip the picker and open in the assigned browser. Where more than one rule matches, the one nearest the top is used.")
         .build();
 
     let search = gtk::SearchEntry::builder()
@@ -289,10 +289,18 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     }
 
     let hint = gtk::Label::builder()
-        .label("e.g. github.com, *.corp.com, github.com/gist")
+        .label("e.g. github.com, *.corp.com, github.com/gist\ncontains:foo matches any link with foo in its domain or path")
         .css_classes(["dim-label", "caption"])
         .halign(gtk::Align::Start)
+        .wrap(true)
         .margin_top(8)
+        .build();
+    // the one line that says why the pattern cannot be saved
+    let problem = gtk::Label::builder()
+        .css_classes(["error", "caption"])
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .visible(false)
         .build();
 
     let content = gtk::ListBox::builder()
@@ -308,6 +316,7 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
         .build();
     outer.append(&content);
     outer.append(&hint);
+    outer.append(&problem);
 
     let dialog = adw::AlertDialog::builder()
         .heading(heading)
@@ -319,12 +328,23 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     dialog.add_responses(&[("cancel", "Cancel"), (save_id, save_label)]);
     dialog.set_response_appearance(save_id, adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some(save_id));
-    // Enter in a field presses Add, so Add waits for something to add
-    dialog.set_response_enabled(save_id, !pattern_row.text().trim().is_empty());
-    let dialog_for_pattern = dialog.clone();
-    pattern_row.connect_changed(move |row| {
-        dialog_for_pattern.set_response_enabled(save_id, !row.text().trim().is_empty());
-    });
+    // Escape closes the dialog without saving
+    dialog.set_close_response("cancel");
+    // Enter in a field presses Add, so Add waits for something to add, and for
+    // a pattern that can match a link
+    let check_pattern = {
+        let dialog = dialog.clone();
+        let problem = problem.clone();
+        move |row: &adw::EntryRow| {
+            let pattern = silo_core::rule::clean_pattern(&row.text());
+            let line = silo_core::rule::pattern_problem(&pattern);
+            problem.set_label(line.as_deref().unwrap_or(""));
+            problem.set_visible(line.is_some());
+            dialog.set_response_enabled(save_id, !pattern.is_empty() && line.is_none());
+        }
+    };
+    check_pattern(&pattern_row);
+    pattern_row.connect_changed(check_pattern);
 
     let pattern_ref = pattern_row.clone();
     let browser_ref = browser_row.clone();
@@ -337,13 +357,8 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
             return;
         }
 
-        let raw_pattern = pattern_ref.text().trim().to_string();
-        let pattern = raw_pattern
-            .strip_prefix("https://")
-            .or_else(|| raw_pattern.strip_prefix("http://"))
-            .unwrap_or(&raw_pattern)
-            .to_string();
-        if pattern.is_empty() {
+        let pattern = silo_core::rule::clean_pattern(&pattern_ref.text());
+        if pattern.is_empty() || silo_core::rule::pattern_problem(&pattern).is_some() {
             return;
         }
 
@@ -598,6 +613,8 @@ fn show_custom_browser_dialog(window: &adw::PreferencesWindow, editing: Option<c
     dialog.add_responses(&[("cancel", "Cancel"), ("add", button)]);
     dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("add"));
+    // Escape closes the dialog without saving
+    dialog.set_close_response("cancel");
     // Enter in a field presses Add, so Add waits for a name and a command
     dialog.set_response_enabled("add", false);
     // Add waits for a name and a command, and refuses a name another custom
@@ -759,7 +776,7 @@ pub fn show_on_page(
         .build();
 
     let welcome_group = adw::PreferencesGroup::builder()
-        .description("Silo lets you choose which browser opens your links.\n\nWhen you click a link in an email, chat or any app, Silo pops up with a list of your browsers and their profiles. You choose one, Silo disappears and the link opens in your chosen browser.\n\nClick a browser to open the link. Click the \"Always\" button next to a browser to create a rule so that domain always opens there.\n\nUse the <b>Browsers</b> tab to hide browsers or profiles you don't use. The <b>Rules</b> tab lets you set domains that should always open in a specific browser, and decide what happens when no rule matches. The <b>Open</b> tab lets you paste a URL and open it in any browser, or check it for safety.\n\nSilo also unwraps tracking redirects. If a link has been wrapped by Outlook SafeLinks or Google, Silo strips the wrapper and shows you where it really goes.")
+        .description("Silo lets you choose which browser opens your links.\n\nWhen you click a link in an email, chat or any app, Silo pops up with a list of your browsers and their profiles. You choose one, Silo disappears and the link opens in your chosen browser.\n\nClick a browser to open the link. Click the \"Always\" button next to a browser to create a rule so that domain always opens there.\n\nUse the <b>Browsers</b> tab to hide browsers or profiles you don't use. The <b>Rules</b> tab lets you set domains, or words in a link, that should always open in a specific browser, and decide what happens when no rule matches. The <b>Open</b> tab lets you paste a URL and open it in any browser, or check it for safety.\n\nSilo also unwraps tracking redirects. If a link has been wrapped by Outlook SafeLinks or Google, Silo strips the wrapper and shows you where it really goes.")
         .build();
 
     welcome_page.add(&welcome_group);
@@ -1204,7 +1221,7 @@ pub fn show_on_page(
     unmatched_group.add(&unmatched_row);
     rules_page.add(&unmatched_group);
 
-    // Domain rules
+    // Link rules
     let (rules_group, rules_list) = build_rules_group(browsers, &window);
     let refresh_list = rules_list.clone();
     rules_page.add(&rules_group);
