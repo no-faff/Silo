@@ -147,8 +147,8 @@ Download the [latest release](../../releases/latest), extract and run
 the install script:
 
 ```bash
-tar xzf silo-1.3.1-linux-x86_64.tar.gz
-cd silo-1.3.1
+tar xzf silo-1.4.0-linux-x86_64.tar.gz
+cd silo-1.4.0
 ./install.sh
 ```
 
