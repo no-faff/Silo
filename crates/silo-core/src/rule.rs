@@ -227,28 +227,40 @@ pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rul
 
 /// The place of the first rule that matches a link the pattern would match.
 fn first_catching(rules: &[Rule], pattern: &str) -> Option<usize> {
-    let pattern = pattern.to_lowercase();
-    let (domain, path) = if let Some(ext) = pattern.strip_prefix("ext:") {
-        (String::new(), format!("/x.{ext}"))
-    } else if let Some(text) = pattern.strip_prefix("contains:") {
-        // a link whose domain and path are exactly the text
+    let stand_ins = stand_in_links(&pattern.to_lowercase());
+    rules
+        .iter()
+        .position(|r| stand_ins.iter().any(|(domain, path)| url_matches(domain, path, &r.pattern)))
+}
+
+/// Links the pattern matches, as a domain and a path each, for finding the
+/// earlier rules that would catch them.
+fn stand_in_links(pattern: &str) -> Vec<(String, String)> {
+    if let Some(ext) = pattern.strip_prefix("ext:") {
+        return vec![(String::new(), format!("/x.{ext}"))];
+    }
+    if let Some(text) = pattern.strip_prefix(CONTAINS) {
+        // The text can fall anywhere in the domain and path: wholly in the
+        // path, or starting at a domain, which ends at the first slash.
         let text = text.trim();
         if text.is_empty() {
-            return None;
+            return Vec::new();
         }
-        (String::new(), text.to_string())
-    } else {
-        let (domain, path) = match pattern.find('/') {
-            Some(idx) => (&pattern[..idx], &pattern[idx..]),
-            None => (pattern.as_str(), "/"),
+        let in_domain = match text.find('/') {
+            Some(at) => (text[..at].to_string(), text[at..].to_string()),
+            None => (text.to_string(), "/".to_string()),
         };
-        let path = match path.strip_suffix("/*") {
-            Some(prefix) => format!("{prefix}/x"),
-            None => path.to_string(),
-        };
-        (domain.replacen("*.", "x.", 1), path)
+        return vec![(String::new(), text.to_string()), in_domain];
+    }
+    let (domain, path) = match pattern.find('/') {
+        Some(idx) => (&pattern[..idx], &pattern[idx..]),
+        None => (pattern, "/"),
     };
-    rules.iter().position(|r| url_matches(&domain, &path, &r.pattern))
+    let path = match path.strip_suffix("/*") {
+        Some(prefix) => format!("{prefix}/x"),
+        None => path.to_string(),
+    };
+    vec![(domain.replacen("*.", "x.", 1), path)]
 }
 
 /// Where `rule` is now: `at`, where it was listed, unless the list has changed
@@ -325,9 +337,12 @@ pub fn pattern_problem(pattern: &str) -> Option<String> {
         return None;
     }
     if let Some(ext) = lower.strip_prefix("ext:") {
-        return ext
-            .contains('*')
-            .then(|| "ext: takes just the extension, for example ext:pdf".to_string());
+        // the extension has no dot of its own: ext:.pdf looks for ..pdf
+        let cannot_match = ext.trim().is_empty()
+            || ext.starts_with('.')
+            || ext.contains('*')
+            || ext.contains(char::is_whitespace);
+        return cannot_match.then(|| "ext: takes just the extension, for example ext:pdf".to_string());
     }
     if !lower.contains('*') {
         return None;
@@ -1151,6 +1166,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_contains_rule_goes_ahead_of_a_domain_rule_that_would_catch_its_links() {
+        let mut rules = vec![rule("a.com"), rule("github.com")];
+        put_rule(&mut rules, None, rule("contains:github.com/gist"));
+        assert_eq!(patterns(&rules), ["a.com", "contains:github.com/gist", "github.com"]);
+        let found = find_matching_rule(&rules, "github.com", "/gist/abc").unwrap();
+        assert_eq!(found.pattern, "contains:github.com/gist");
+
+        let mut rules = vec![rule("foo.example.org"), rule("a.com")];
+        put_rule(&mut rules, None, rule("contains:foo.example.org"));
+        assert_eq!(patterns(&rules), ["contains:foo.example.org", "foo.example.org", "a.com"]);
+
+        let mut rules = vec![rule("*.corp.com/internal"), rule("a.com")];
+        put_rule(&mut rules, None, rule("contains:x.corp.com/internal/wiki"));
+        assert_eq!(
+            patterns(&rules),
+            ["contains:x.corp.com/internal/wiki", "*.corp.com/internal", "a.com"]
+        );
+
+        // a word that no earlier rule can hold stays last
+        let mut rules = vec![rule("github.com/gist"), rule("a.com")];
+        put_rule(&mut rules, None, rule("contains:corp"));
+        assert_eq!(patterns(&rules), ["github.com/gist", "a.com", "contains:corp"]);
+    }
+
+    #[test]
     fn the_same_contains_text_twice_is_one_rule() {
         let mut rules = vec![rule("contains:foo"), rule("a.com")];
         put_rule(&mut rules, None, exception_rule("contains:foo"));
@@ -1297,6 +1337,11 @@ mod tests {
         assert_eq!(pattern_problem("ext:*.pdf"), Some(ext.to_string()));
         assert_eq!(pattern_problem("ext:*"), Some(ext.to_string()));
         assert_eq!(pattern_problem("EXT:*"), Some(ext.to_string()));
+        for never in ["ext:.pdf", "ext:", "ext:  ", "EXT:.PDF", "ext: pdf", "ext:p df"] {
+            assert_eq!(pattern_problem(never), Some(ext.to_string()), "{never}");
+            assert!(!url_matches("x.org", "/a.pdf", never), "{never} matched");
+        }
+        assert_eq!(pattern_problem("ext:pdf"), None);
     }
 
     #[test]
