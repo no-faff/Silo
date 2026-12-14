@@ -9,6 +9,7 @@ serde_json = "1"
 dirs = "7"
 configparser = "3"
 url = "2"
+percent-encoding = "2"
 shlex = "2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 

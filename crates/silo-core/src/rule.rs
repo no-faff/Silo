@@ -1,5 +1,6 @@
 use crate::config::{BrowserRef, Config, Rule};
 use crate::browser::BrowserEntry;
+use percent_encoding::percent_decode_str;
 
 /// Finds the first rule whose pattern matches the given domain and path.
 pub fn find_matching_rule<'a>(rules: &'a [Rule], domain: &str, path: &str) -> Option<&'a Rule> {
@@ -14,7 +15,8 @@ pub fn find_matching_rule<'a>(rules: &'a [Rule], domain: &str, path: &str) -> Op
 ///   "github.com/gist"     - domain + path prefix (/gist, /gist/abc, etc.)
 ///   "github.com/gist/*"   - domain + path wildcard (explicit)
 ///   "*.corp.com/internal"  - subdomain wildcard + path prefix
-///   "ext:html"            - file extension (matches file:// URLs)
+///   "ext:html"            - a path ending .html, in a file link or a web link
+///   "contains:foo"        - the text foo anywhere in the domain and path (not the query)
 pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
@@ -29,6 +31,18 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
         return path.ends_with(&suffix);
     }
 
+    // The text is read as written: * and / mean themselves, and the path is
+    // read as a person reads it, so %20 is a space. This branch comes before
+    // the split at the first /, which would take "contains:github.com" for a
+    // domain.
+    if let Some(text) = pattern.strip_prefix("contains:") {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        return format!("{domain}{}", read_path(&path)).contains(text);
+    }
+
     match pattern.find('/') {
         None => {
             // Domain-only pattern
@@ -41,6 +55,22 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
             domain_matches(domain_part, &domain) && path_matches(&path, path_part)
         }
     }
+}
+
+/// A path as a person reads it: %20 is a space and %C3%A9 is an e acute. An
+/// encoded /, ? or # stays encoded, as it is part of a name and not a place
+/// where the path divides or ends.
+fn read_path(path: &str) -> String {
+    const HELD: [(&str, &str); 3] = [("%2f", "\u{1}2f"), ("%3f", "\u{1}3f"), ("%23", "\u{1}23")];
+    let mut held = path.to_lowercase();
+    for (encoded, mark) in HELD {
+        held = held.replace(encoded, mark);
+    }
+    let mut read = percent_decode_str(&held).decode_utf8_lossy().to_lowercase();
+    for (encoded, mark) in HELD {
+        read = read.replace(mark, encoded);
+    }
+    read
 }
 
 /// Matches a domain against a pattern. Supports exact, www prefix and
@@ -153,17 +183,23 @@ fn unlisted_profile(all: &[BrowserEntry], wanted: &BrowserRef) -> Option<Browser
     })
 }
 
+/// Whether two patterns are one rule: capitals do not tell them apart, as
+/// they do not change what a pattern matches.
+fn same_pattern(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Adds `new`, or saves it over the rule being edited, which was listed at
 /// the given place. An edit keeps its place in the list.
 pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rule) {
     let edited = editing.and_then(|(at, rule)| position_of(rules, at, rule));
     if let Some(at) = edited
-        && rules[at].pattern == new.pattern
+        && same_pattern(&rules[at].pattern, &new.pattern)
     {
         rules[at] = new;
         return;
     }
-    let at = edited.or_else(|| rules.iter().position(|r| r.pattern == new.pattern));
+    let at = edited.or_else(|| rules.iter().position(|r| same_pattern(&r.pattern, &new.pattern)));
     if let Some(at) = edited {
         rules.remove(at);
     }
@@ -171,11 +207,11 @@ pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rul
     let others_before = |at: usize| {
         rules[..at.min(rules.len())]
             .iter()
-            .filter(|r| r.pattern != new.pattern)
+            .filter(|r| !same_pattern(&r.pattern, &new.pattern))
             .count()
     };
     let kept_place = at.map(others_before);
-    rules.retain(|r| r.pattern != new.pattern);
+    rules.retain(|r| !same_pattern(&r.pattern, &new.pattern));
     let before = match (edited, kept_place) {
         // an edit keeps the place the person gave it
         (Some(_), Some(place)) => place,
@@ -194,6 +230,13 @@ fn first_catching(rules: &[Rule], pattern: &str) -> Option<usize> {
     let pattern = pattern.to_lowercase();
     let (domain, path) = if let Some(ext) = pattern.strip_prefix("ext:") {
         (String::new(), format!("/x.{ext}"))
+    } else if let Some(text) = pattern.strip_prefix("contains:") {
+        // a link whose domain and path are exactly the text
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        (String::new(), text.to_string())
     } else {
         let (domain, path) = match pattern.find('/') {
             Some(idx) => (&pattern[..idx], &pattern[idx..]),
@@ -241,6 +284,80 @@ pub fn delete_rule(rules: &mut Vec<Rule>, at: usize, rule: &Rule) {
 pub fn matches_filter(pattern: &str, browser_line: &str, filter: &str) -> bool {
     let filter = filter.trim().to_lowercase();
     pattern.to_lowercase().contains(&filter) || browser_line.to_lowercase().contains(&filter)
+}
+
+/// Cleans what was typed into the rule dialog's pattern field: surrounding
+/// spaces and a leading `https://` or `http://` come off, and a `contains:`
+/// rule is saved with its prefix in lower case and its text trimmed, keeping
+/// the capitals the person typed.
+pub fn clean_pattern(raw: &str) -> String {
+    let raw = raw.trim();
+    let pattern = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    match pattern.get(..CONTAINS.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(CONTAINS) => {
+            format!("{CONTAINS}{}", pattern[CONTAINS.len()..].trim())
+        }
+        _ => pattern.to_string(),
+    }
+}
+
+const CONTAINS: &str = "contains:";
+
+/// The one line the rule dialog shows under its hint when `pattern` (as
+/// `clean_pattern` gives it) can never match a link, or None when it can be
+/// saved. A `*` works in two places only: a leading `*.` on the domain and a
+/// closing `/*` on the path. Anywhere else it is a character no domain holds.
+pub fn pattern_problem(pattern: &str) -> Option<String> {
+    let lower = pattern.to_lowercase();
+    if let Some(text) = lower.strip_prefix(CONTAINS) {
+        if text.trim().is_empty() {
+            return Some("Type the text to look for after contains:, for example contains:foo".to_string());
+        }
+        if text.contains('*') {
+            let word = single_word(pattern.get(CONTAINS.len()..).unwrap_or_default());
+            return Some(format!(
+                "contains: looks for exactly what you type, so leave out the *. For example contains:{word}"
+            ));
+        }
+        return None;
+    }
+    if let Some(ext) = lower.strip_prefix("ext:") {
+        return ext
+            .contains('*')
+            .then(|| "ext: takes just the extension, for example ext:pdf".to_string());
+    }
+    if !lower.contains('*') {
+        return None;
+    }
+    let (domain, path) = match lower.find('/') {
+        Some(at) => (&lower[..at], &lower[at..]),
+        None => (lower.as_str(), ""),
+    };
+    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+    let path = path.strip_suffix("/*").unwrap_or(path);
+    if !domain.contains('*') && !path.contains('*') {
+        return None;
+    }
+    let word = single_word(pattern);
+    Some(format!(
+        "A * only works at the start, as in *.corp.com, or at the end of a path, as in github.com/gist/*. To match {word} anywhere in a link, use contains:{word}"
+    ))
+}
+
+/// The word a person typed around their stars when there is just one, as in
+/// `*foo*`, with spaces and dots trimmed off; otherwise `foo`.
+fn single_word(typed: &str) -> String {
+    let mut pieces = typed.split('*').filter(|piece| !piece.is_empty());
+    match (pieces.next(), pieces.next()) {
+        (Some(piece), None) => {
+            let word = piece.trim_matches(|c: char| c == ' ' || c == '.');
+            if word.is_empty() { "foo" } else { word }.to_string()
+        }
+        _ => "foo".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -809,5 +926,401 @@ mod tests {
         };
         let opened = destination(&config, &[], "work.test", "/").unwrap();
         assert_eq!(opened.display_name, "Work");
+    }
+
+    // -- contains: rules --
+
+    fn processed(url: &str) -> (String, String) {
+        let p = crate::url::process_url(url);
+        (p.domain.unwrap_or_default(), p.path)
+    }
+
+    fn link_matches(url: &str, pattern: &str) -> bool {
+        let (domain, path) = processed(url);
+        url_matches(&domain, &path, pattern)
+    }
+
+    #[test]
+    fn contains_matches_text_in_the_domain() {
+        assert!(url_matches("foo.example.org", "/", "contains:foo"));
+        assert!(url_matches("example.org", "/", "contains:ample.o"));
+        assert!(!url_matches("bar.example.org", "/", "contains:foo"));
+    }
+
+    #[test]
+    fn contains_matches_text_in_the_path() {
+        assert!(url_matches("example.org", "/x/foo/y", "contains:foo"));
+        assert!(url_matches("github.com", "/gist/abc", "contains:github.com/gist"));
+        assert!(url_matches("github.com", "/gist/abc", "contains:com/gist"));
+        assert!(!url_matches("github.com", "/other", "contains:github.com/gist"));
+    }
+
+    #[test]
+    fn contains_ignores_case_both_ways() {
+        assert!(url_matches("example.org", "/FOO", "contains:Foo"));
+        assert!(url_matches("example.org", "/foo", "contains:FOO"));
+        assert!(url_matches("Foo.Example.org", "/", "contains:foo"));
+        assert!(url_matches("example.org", "/foo", "Contains:foo"));
+        assert!(url_matches("example.org", "/foo", "CONTAINS:foo"));
+    }
+
+    #[test]
+    fn contains_does_not_look_at_the_query() {
+        assert!(link_matches("https://example.org/a/foo?x=1", "contains:foo"));
+        assert!(!link_matches("https://example.org/a?x=foo#foo", "contains:foo"));
+        assert!(link_matches("https://example.org/a?x=foo#foo", "contains:/a"));
+        assert!(!link_matches("https://duckduckgo.com/?q=foo", "contains:foo"));
+    }
+
+    #[test]
+    fn contains_does_not_see_the_scheme_or_the_port() {
+        assert!(link_matches("https://example.org:8080/x", "contains:example.org/x"));
+        assert!(!link_matches("https://example.org:8080/", "contains:8080"));
+        assert!(!link_matches("https://example.org:8080/", "contains:https"));
+        assert!(!link_matches("https://example.org/", "contains:org:"));
+    }
+
+    #[test]
+    fn contains_reads_a_percent_encoded_path() {
+        let url = "https://e.org/my%20docs/caf%C3%A9";
+        assert!(link_matches(url, "contains:my docs"));
+        assert!(link_matches(url, "contains:café"));
+        assert!(link_matches(url, "contains:docs/caf"));
+        assert!(!link_matches(url, "contains:my%20docs"));
+    }
+
+    #[test]
+    fn an_encoded_slash_question_mark_or_hash_is_not_read_as_one() {
+        assert!(url_matches("x.org", "/a%2fgist%2fb", "contains:a%2fgist"));
+        assert!(!url_matches("x.org", "/a%2fgist%2fb", "contains:a/gist"));
+        assert!(!url_matches("x.org", "/a%3fx", "contains:?x"));
+        assert!(!url_matches("x.org", "/a%23x", "contains:#x"));
+        assert!(url_matches("x.org", "/a%2Fb", "contains:a%2fb"));
+        assert!(url_matches("x.org", "/a/b%20c", "contains:a/b c"));
+    }
+
+    #[test]
+    fn contains_reads_a_decoded_capital() {
+        assert!(link_matches("https://e.org/caf%C3%89", "contains:café"));
+        assert!(link_matches("https://e.org/caf%C3%89", "contains:CAFÉ"));
+    }
+
+    #[test]
+    fn a_contains_with_no_text_matches_nothing() {
+        assert!(url_matches("example.org", "/foo", "contains:foo"));
+        for pattern in ["contains:", "contains:   ", "CONTAINS:", "Contains:\t"] {
+            assert!(!url_matches("example.org", "/", pattern), "{pattern}");
+            assert!(!url_matches("", "", pattern), "{pattern}");
+            assert!(!url_matches("", "/home/fred/notes.txt", pattern), "{pattern}");
+            assert!(!url_matches("example.org", "/contains:", pattern), "{pattern}");
+        }
+        // a rule whose text is only a space inside is not text either
+        assert!(!url_matches("example.org", "/a b", "contains: "));
+    }
+
+    #[test]
+    fn contains_text_is_trimmed_and_keeps_inner_spaces() {
+        assert!(url_matches("example.org", "/foo", "contains: foo "));
+        assert!(url_matches("example.org", "/my%20docs", "contains:my docs"));
+        assert!(!url_matches("example.org", "/mydocs", "contains:my docs"));
+    }
+
+    #[test]
+    fn contains_with_a_slash_is_not_read_as_a_domain() {
+        assert!(url_matches("github.com", "/gist", "contains:github.com/gist"));
+        assert!(url_matches("github.com", "/gist/x", "contains:/gist/"));
+        // an ordinary path rule is unchanged
+        assert!(url_matches("github.com", "/gist/x", "github.com/gist"));
+        assert!(!url_matches("github.com", "/gists", "github.com/gist"));
+    }
+
+    #[test]
+    fn contains_text_is_literal() {
+        assert!(!url_matches("foo.org", "/", "contains:*foo*"));
+        assert!(!url_matches("foo.org", "/", "contains:foo*"));
+        assert!(url_matches("example.org", "/a*b", "contains:a*b"));
+    }
+
+    #[test]
+    fn a_wrapped_link_is_checked_by_where_it_goes() {
+        let safelinks = "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Ffoo.example.org%2Fx&data=1";
+        assert!(link_matches(safelinks, "contains:foo.example"));
+        assert!(!link_matches(safelinks, "contains:safelinks"));
+        assert!(!link_matches(safelinks, "contains:outlook"));
+
+        let elsewhere = "https://eur01.safelinks.protection.outlook.com/foo/?url=https%3A%2F%2Fother.org%2F";
+        assert!(!link_matches(elsewhere, "contains:foo"));
+        assert!(link_matches(elsewhere, "contains:other.org"));
+
+        let nested = "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fwww.google.com%2Furl%3Fq%3Dhttps%253A%252F%252Ffoo.example.org%252F";
+        assert!(link_matches(nested, "contains:foo.example"));
+        assert!(!link_matches(nested, "contains:google"));
+    }
+
+    #[test]
+    fn contains_matches_a_file_path() {
+        assert!(url_matches("", "/home/fred/notes.txt", "contains:notes"));
+        assert!(link_matches("file:///tmp/foo-notes.txt", "contains:notes"));
+        assert!(!link_matches("file:///tmp/foo-notes.txt", "contains:other"));
+    }
+
+    #[test]
+    fn the_first_matching_rule_wins_whatever_its_kind() {
+        let a = Rule { pattern: "contains:foo".into(), browser: Some(target("a")) };
+        let b = Rule { pattern: "github.com".into(), browser: Some(target("b")) };
+        let rules = vec![a.clone(), b.clone()];
+        assert_eq!(find_matching_rule(&rules, "github.com", "/foo"), Some(&a));
+        let rules = vec![b.clone(), a.clone()];
+        assert_eq!(find_matching_rule(&rules, "github.com", "/foo"), Some(&b));
+        assert_eq!(find_matching_rule(&rules, "github.com", "/bar"), Some(&b));
+        assert_eq!(find_matching_rule(&rules, "gitlab.com", "/foo"), Some(&a));
+    }
+
+    fn contains_config(pattern: &str, browser: Option<BrowserRef>) -> Config {
+        Config {
+            rules: vec![Rule { pattern: pattern.to_string(), browser }],
+            fallback_browser: Some(target("b")),
+            ..Config::default()
+        }
+    }
+
+    fn goes_to_path(config: &Config, domain: &str, path: &str) -> Option<String> {
+        let detected = [found("a"), found("b"), found("c")];
+        destination(config, &detected, domain, path).map(|e| e.display_name)
+    }
+
+    #[test]
+    fn a_contains_rule_opens_its_browser_and_leaves_other_links_to_the_fallback() {
+        let config = contains_config("contains:foo", Some(target("a")));
+        assert_eq!(goes_to_path(&config, "x.org", "/foo"), Some("a".to_string()));
+        assert_eq!(goes_to_path(&config, "x.org", "/bar"), Some("b".to_string()));
+    }
+
+    #[test]
+    fn a_contains_rule_with_no_browser_asks_for_the_picker() {
+        let config = contains_config("contains:foo", None);
+        assert_eq!(goes_to_path(&config, "x.org", "/foo"), None);
+        assert_eq!(goes_to_path(&config, "x.org", "/bar"), Some("b".to_string()));
+    }
+
+    #[test]
+    fn a_contains_rule_whose_browser_is_gone_is_stale_and_leaves_the_fallback() {
+        let config = contains_config("contains:foo", Some(target("gone")));
+        assert_eq!(goes_to_path(&config, "x.org", "/foo"), Some("b".to_string()));
+        let detected = [found("a"), found("b")];
+        assert_eq!(find_stale_rules(&config.rules, &detected).len(), 1);
+    }
+
+    #[test]
+    fn a_contains_rule_opens_a_hidden_browser() {
+        let mut config = hiding_a_and_b();
+        config.rules[0].pattern = "contains:ruled".to_string();
+        assert_eq!(goes_to_path(&config, "x.org", "/ruled"), Some("a".to_string()));
+        assert_eq!(goes_to_path(&config, "x.org", "/other"), Some("b".to_string()));
+    }
+
+    #[test]
+    fn a_new_domain_rule_goes_ahead_of_an_earlier_contains_rule_that_catches_it() {
+        let mut rules = vec![rule("a.com"), rule("contains:foo")];
+        put_rule(&mut rules, None, rule("foo.org"));
+        assert_eq!(patterns(&rules), ["a.com", "foo.org", "contains:foo"]);
+
+        let mut rules = vec![rule("a.com"), rule("contains:foo")];
+        put_rule(&mut rules, None, rule("github.com/foo"));
+        assert_eq!(patterns(&rules), ["a.com", "github.com/foo", "contains:foo"]);
+
+        let mut rules = vec![rule("a.com"), rule("contains:foo")];
+        put_rule(&mut rules, None, rule("bar.org"));
+        assert_eq!(patterns(&rules), ["a.com", "contains:foo", "bar.org"]);
+    }
+
+    #[test]
+    fn a_new_contains_rule_goes_last_unless_a_shorter_one_holds_its_text() {
+        let mut rules = vec![rule("contains:fo"), rule("github.com")];
+        put_rule(&mut rules, None, rule("contains:foo"));
+        assert_eq!(patterns(&rules), ["contains:foo", "contains:fo", "github.com"]);
+
+        let mut rules = vec![rule("github.com"), rule("a.com")];
+        put_rule(&mut rules, None, rule("contains:foo"));
+        assert_eq!(patterns(&rules), ["github.com", "a.com", "contains:foo"]);
+
+        // an ext: rule that catches a text ending in its extension
+        let mut rules = vec![rule("ext:pdf"), rule("a.com")];
+        put_rule(&mut rules, None, rule("contains:report.pdf"));
+        assert_eq!(patterns(&rules), ["contains:report.pdf", "ext:pdf", "a.com"]);
+    }
+
+    #[test]
+    fn the_same_contains_text_twice_is_one_rule() {
+        let mut rules = vec![rule("contains:foo"), rule("a.com")];
+        put_rule(&mut rules, None, exception_rule("contains:foo"));
+        assert_eq!(patterns(&rules), ["contains:foo", "a.com"]);
+        assert!(rules[0].browser.is_none());
+    }
+
+    #[test]
+    fn an_edited_contains_rule_keeps_its_place() {
+        let mut rules = vec![rule("a.com"), rule("contains:foo"), rule("c.com")];
+        put_rule(&mut rules, Some((1, &rule("contains:foo"))), rule("contains:foobar"));
+        assert_eq!(patterns(&rules), ["a.com", "contains:foobar", "c.com"]);
+    }
+
+    #[test]
+    fn a_pattern_in_other_capitals_is_the_same_rule() {
+        let mut rules = vec![rule("contains:foo"), rule("a.com")];
+        put_rule(&mut rules, None, exception_rule("contains:Foo"));
+        assert_eq!(patterns(&rules), ["contains:Foo", "a.com"]);
+
+        let mut rules = vec![rule("GitHub.com"), rule("a.com")];
+        put_rule(&mut rules, None, rule("github.com"));
+        assert_eq!(patterns(&rules), ["github.com", "a.com"]);
+
+        let mut rules = vec![rule("a.com"), rule("contains:foo")];
+        put_rule(&mut rules, Some((1, &rule("contains:foo"))), exception_rule("contains:FOO"));
+        assert_eq!(patterns(&rules), ["a.com", "contains:FOO"]);
+    }
+
+    #[test]
+    fn the_filter_lists_contains_rules() {
+        assert!(matches_filter("contains:foo", "Brave", "contains"));
+        assert!(matches_filter("contains:foo", "Brave", "foo"));
+        assert!(!matches_filter("github.com", "Brave", "contains"));
+    }
+
+    #[test]
+    fn a_contains_stand_in_for_ordering_is_the_text_and_not_a_domain() {
+        // the rule's text holds a slash: it must not be split into a domain
+        // "contains:foo" and a path
+        let rules = vec![rule("contains:foo")];
+        assert_eq!(first_catching(&rules, "contains:foo/bar"), Some(0));
+        assert_eq!(first_catching(&rules, "contains:bar/baz"), None);
+        let rules = vec![rule("github.com/foo")];
+        assert_eq!(first_catching(&rules, "contains:foo/bar"), None);
+        // no text: nothing catches it and it catches nothing
+        let rules = vec![rule("contains:"), rule("contains:foo")];
+        assert_eq!(first_catching(&rules, "contains:"), None);
+        assert_eq!(first_catching(&rules, "contains:   "), None);
+    }
+
+    // -- cleaning and checking what the dialog is given --
+
+    /// What the dialog's inline clean-up gave for every form before
+    /// `clean_pattern` took it over.
+    fn old_clean(raw: &str) -> String {
+        let raw = raw.trim().to_string();
+        raw.strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or(&raw)
+            .to_string()
+    }
+
+    #[test]
+    fn clean_pattern_trims_a_contains_rule_and_writes_its_prefix_in_lower_case() {
+        assert_eq!(clean_pattern("Contains: Foo "), "contains:Foo");
+        assert_eq!(clean_pattern("  CONTAINS:  "), "contains:");
+        assert_eq!(clean_pattern("contains:my docs"), "contains:my docs");
+        assert_eq!(clean_pattern("  contains:foo/bar  "), "contains:foo/bar");
+    }
+
+    #[test]
+    fn clean_pattern_leaves_the_other_forms_as_they_were() {
+        for raw in [
+            "https://github.com/",
+            "http://x.com/p",
+            " *.corp.com ",
+            "ext:html",
+            "github.com/gist/*",
+            "github.com",
+            "HTTPS://Github.com",
+            "*foo*",
+            "",
+            "   ",
+        ] {
+            assert_eq!(clean_pattern(raw), old_clean(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_star_that_cannot_work_is_a_problem_and_never_matched_anything() {
+        let cases = [
+            ("*foo*", "foo.org", "/"),
+            ("foo*", "foo.org", "/"),
+            ("*", "foo.org", "/"),
+            ("*.*.com", "a.b.com", "/"),
+            ("*.foo.*", "x.foo.org", "/"),
+            ("github.com/*/issues", "github.com", "/a/issues"),
+            ("github.com/gist*", "github.com", "/gistx"),
+            ("contains:*foo*", "foo.org", "/"),
+            ("ext:*", "x.org", "/a.pdf"),
+            ("ext:*.pdf", "x.org", "/a.pdf"),
+        ];
+        for (pattern, domain, path) in cases {
+            assert!(!url_matches(domain, path, pattern), "{pattern} matched");
+            assert!(pattern_problem(pattern).is_some(), "{pattern} has no problem");
+        }
+    }
+
+    #[test]
+    fn the_star_line_takes_its_word_from_what_was_typed() {
+        let star = |word: &str| {
+            format!(
+                "A * only works at the start, as in *.corp.com, or at the end of a path, as in github.com/gist/*. To match {word} anywhere in a link, use contains:{word}"
+            )
+        };
+        assert_eq!(pattern_problem("*foo*"), Some(star("foo")));
+        assert_eq!(pattern_problem("foo*"), Some(star("foo")));
+        assert_eq!(pattern_problem("*.corp.*"), Some(star("corp")));
+        assert_eq!(pattern_problem("*Corp*"), Some(star("Corp")));
+        assert_eq!(pattern_problem("* foo *"), Some(star("foo")));
+        assert_eq!(pattern_problem("*.google.com/*/x"), Some(star("foo")));
+        assert_eq!(pattern_problem("*"), Some(star("foo")));
+        assert_eq!(pattern_problem("github.com/*/issues"), Some(star("foo")));
+        assert_eq!(pattern_problem("*..*"), Some(star("foo")));
+
+        let contains_star = |word: &str| {
+            format!("contains: looks for exactly what you type, so leave out the *. For example contains:{word}")
+        };
+        assert_eq!(pattern_problem("contains:*foo*"), Some(contains_star("foo")));
+        assert_eq!(pattern_problem("contains:*corp*"), Some(contains_star("corp")));
+        assert_eq!(pattern_problem("contains:a*b"), Some(contains_star("foo")));
+        assert_eq!(pattern_problem("contains:*"), Some(contains_star("foo")));
+    }
+
+    #[test]
+    fn only_one_problem_shows_and_the_empty_contains_comes_first() {
+        let empty = "Type the text to look for after contains:, for example contains:foo";
+        assert_eq!(pattern_problem("contains:"), Some(empty.to_string()));
+        assert_eq!(pattern_problem("contains:   "), Some(empty.to_string()));
+        assert_eq!(pattern_problem("CONTAINS:"), Some(empty.to_string()));
+        assert!(pattern_problem("contains:*").unwrap().starts_with("contains: looks for"));
+        let ext = "ext: takes just the extension, for example ext:pdf";
+        assert_eq!(pattern_problem("ext:*.pdf"), Some(ext.to_string()));
+        assert_eq!(pattern_problem("ext:*"), Some(ext.to_string()));
+        assert_eq!(pattern_problem("EXT:*"), Some(ext.to_string()));
+    }
+
+    #[test]
+    fn the_stars_that_work_are_not_problems_and_do_match() {
+        let working = [
+            ("*.corp.com", "a.corp.com", "/"),
+            ("github.com/gist/*", "github.com", "/gist/abc"),
+            ("*.corp.com/internal/*", "a.corp.com", "/internal/x"),
+            ("*.corp.com/*", "a.corp.com", "/x"),
+        ];
+        for (pattern, domain, path) in working {
+            assert!(url_matches(domain, path, pattern), "{pattern} did not match");
+            assert_eq!(pattern_problem(pattern), None, "{pattern}");
+        }
+        for pattern in [
+            "github.com/gist",
+            "github.com",
+            "ext:pdf",
+            "contains:foo",
+            "contains:foo/bar",
+            "",
+        ] {
+            assert_eq!(pattern_problem(pattern), None, "{pattern}");
+        }
+        assert_eq!(pattern_problem(&clean_pattern(" Contains: Foo ")), None);
     }
 }
