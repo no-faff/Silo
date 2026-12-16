@@ -150,8 +150,12 @@ fn handle_url(app: &adw::Application, url: &str) {
         return;
     }
 
-    // with a saved browser gone, the picker is shown to say so
-    if browsers.len() == 1 && gone.is_none() {
+    // a settings file with a mistake in it leaves no rules to follow
+    let problem = silo_core::config::problem();
+
+    // with a saved browser gone, or the settings unread, the picker is shown to
+    // say so
+    if browsers.len() == 1 && gone.is_none() && problem.is_none() {
         if let Err(e) = silo_core::launcher::launch(&browsers[0], launch_url) {
             eprintln!("silo: {e}");
             show_launch_failure(app, &browsers[0], &e);
@@ -172,7 +176,10 @@ fn handle_url(app: &adw::Application, url: &str) {
             path: &processed.path,
         }),
     };
-    crate::picker::show(app, &link, &browsers, &config);
+    let picker = crate::picker::show(app, &link, &browsers, &config);
+    if let Some(why) = problem {
+        show_config_problem(Some(picker.upcast_ref()), &why, || {});
+    }
 }
 
 pub fn show_error_dialog(app: &adw::Application, heading: &str, body: &str) {
