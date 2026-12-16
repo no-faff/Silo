@@ -185,13 +185,23 @@ fn handle_url(app: &adw::Application, url: &str) {
 
     let browsers = silo_core::browser::picker_browsers(detected, &config, gone.is_some());
 
-    if browsers.is_empty() {
-        show_error_dialog(app, "No browsers found", "Install a browser and try again.");
-        return;
-    }
-
     // a settings file with a mistake in it leaves no rules to follow
     let problem = silo_core::config::problem();
+
+    if browsers.is_empty() {
+        // with the file unread, the browsers added by hand are not known, so
+        // the file is what to report
+        match problem {
+            Some(why) => {
+                let hold = std::cell::RefCell::new(Some(app.hold()));
+                show_config_problem(None, &why, move || {
+                    hold.borrow_mut().take();
+                });
+            }
+            None => show_error_dialog(app, "No browsers found", "Install a browser and try again."),
+        }
+        return;
+    }
 
     // with a saved browser gone, or the settings unread, the picker is shown to
     // say so
