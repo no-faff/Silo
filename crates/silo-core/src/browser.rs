@@ -82,7 +82,7 @@ pub fn rule_choices(
         .cloned()
         .unwrap_or_else(|| BrowserEntry {
             desktop_file: desktop_file.clone(),
-            display_name: format!("{desktop_file} (not found)"),
+            display_name: not_found_name(desktop_file),
             icon: String::new(),
             profile_args: current.args.clone(),
             exec: String::new(),
@@ -93,6 +93,15 @@ pub fn rule_choices(
     choices.push(target);
     let at = choices.len() - 1;
     (choices, Some(at))
+}
+
+/// The name a saved browser has in a list of browsers when it is not found.
+/// The words come first, as a list cuts off the end of a long name.
+fn not_found_name(desktop_file: &str) -> String {
+    let name = desktop_file
+        .strip_prefix("custom:")
+        .unwrap_or_else(|| desktop_file.strip_suffix(".desktop").unwrap_or(desktop_file));
+    format!("Not found: {name}")
 }
 
 enum BrowserFamily {
@@ -781,7 +790,12 @@ mod tests {
         );
         assert_eq!(
             listed(Some(&target("--profile /gone"))),
-            (vec!["--profile /f/a".into(), "firefox.desktop (not found)".into()], Some(1))
+            (vec!["--profile /f/a".into(), "Not found: firefox".into()], Some(1))
+        );
+        let custom = BrowserRef { desktop_file: "custom:Work".into(), args: None };
+        assert_eq!(
+            listed(Some(&custom)),
+            (vec!["--profile /f/a".into(), "Not found: Work".into()], Some(1))
         );
     }
 
