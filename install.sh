@@ -16,6 +16,15 @@ mkdir -p "${INSTALL_DIR}"
 # where the program is a link, the file it leads to is the one replaced
 target=$(readlink -f "${INSTALL_DIR}/${BINARY_NAME}")
 trap 'rm -f "${target}.new"' EXIT
+# a Silo that is open goes on running the old program until it is closed
+still_open=no
+for exe in /proc/[0-9]*/exe; do
+    # Linux marks the path of a program replaced since it started
+    running=$(readlink "${exe}" 2>/dev/null || true)
+    if [ "${running% (deleted)}" = "${target}" ]; then
+        still_open=yes
+    fi
+done
 cp "${BINARY_NAME}" "${target}.new"
 chmod +x "${target}.new"
 mv -f "${target}.new" "${target}"
@@ -65,6 +74,9 @@ if [ -f "${HOST_SRC}" ] && [ -f "${FIREFOX_MANIFEST_SRC}" ]; then
 fi
 
 echo "Installed to ${INSTALL_DIR}/${BINARY_NAME}"
+if [ "${still_open}" = yes ]; then
+    echo "Silo is still open from before the upgrade. Close its window so that links open in the new version."
+fi
 
 # Check if the install directory is in PATH
 case ":${PATH}:" in
