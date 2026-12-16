@@ -77,15 +77,15 @@ fn try_unwrap(raw: &str) -> Option<String> {
             .query_pairs()
             .find(|(k, _)| k == "url")
             .map(|(_, v)| v.to_string())?;
-        if !inner.is_empty() {
+        if is_web_address(&inner) {
             return Some(inner);
         }
     }
 
-    // Google redirect (all regional variants: google.com, google.co.uk, etc.).
+    // Google redirect (google.com and Google's country domains).
     // The destination is in q=, or in url= when q= holds no web address, as q=
     // can be empty or hold search words. Only a web address is taken.
-    if (host.starts_with("google.") || host.contains(".google.")) && parsed.path() == "/url" {
+    if is_google_host(&host) && parsed.path() == "/url" {
         let value = |name: &str| {
             parsed
                 .query_pairs()
@@ -99,8 +99,28 @@ fn try_unwrap(raw: &str) -> Option<String> {
     None
 }
 
+/// Whether the host is google.com, google.cat or a country domain such as
+/// google.de, google.co.uk or google.com.au, or a subdomain of one. A host
+/// that only has a "google" label, such as google.example.net, is not.
+fn is_google_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    let Some(at) = labels.iter().rposition(|label| *label == "google") else {
+        return false;
+    };
+    let country = |label: &str| label.len() == 2 && label.bytes().all(|b| b.is_ascii_lowercase());
+    match labels[at + 1..] {
+        ["com" | "cat"] => true,
+        [cc] => country(cc),
+        ["co" | "com", cc] => country(cc),
+        _ => false,
+    }
+}
+
+/// Whether the text is an http or https address as it stands. It is opened as
+/// written, so a space before it or a missing // is not tidied away.
 fn is_web_address(text: &str) -> bool {
-    url::Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    let lower = text.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")) && url::Url::parse(text).is_ok()
 }
 
 /// Returns the Office document type if the URL path ends with a known
@@ -253,8 +273,56 @@ mod tests {
                 assert_eq!(result.final_url, wrapped);
             }
         }
+        for inner in ["%20https%3A%2F%2Fexample.com", "https%3Aexample.com"] {
+            let wrapped = format!("https://www.google.com/url?q={inner}");
+            assert_eq!(process_url(&wrapped).final_url, wrapped);
+        }
         let plain = process_url("https://www.google.com/url?q=HTTP%3A%2F%2Fexample.com");
         assert_eq!(plain.final_url, "HTTP://example.com");
+    }
+
+    #[test]
+    fn safelinks_takes_only_web_addresses() {
+        for inner in ["chrome%3A%2F%2Fsettings", "ftp%3A%2F%2Fhost%2Ffile", "file%3A%2F%2Fhost%2Ffile", "--incognito"] {
+            let wrapped = format!("https://eur02.safelinks.protection.outlook.com/?url={inner}&data=abc");
+            assert_eq!(process_url(&wrapped).final_url, wrapped);
+        }
+    }
+
+    #[test]
+    fn googles_own_hosts_are_unwrapped() {
+        for host in [
+            "google.com",
+            "www.google.com",
+            "news.google.com",
+            "www.google.co.uk",
+            "google.com.au",
+            "www.google.de",
+            "www.google.cat",
+            "WWW.GOOGLE.COM",
+            "www.google.com.",
+        ] {
+            let result = process_url(&format!("https://{host}/url?q=https%3A%2F%2Fexample.com%2F"));
+            assert_eq!(result.final_url, "https://example.com/", "{host}");
+        }
+    }
+
+    #[test]
+    fn hosts_that_only_look_like_google_are_not_unwrapped() {
+        for host in [
+            "google.example.net",
+            "www.google.co.uk.evil.com",
+            "google.com.evil.com",
+            "notgoogle.com",
+            "google.evil",
+            "google.co.evil",
+            "google.net.uk",
+            "google.com.a1",
+            "google",
+        ] {
+            let wrapped = format!("https://{host}/url?url=https%3A%2F%2Fexample.com%2F");
+            assert_eq!(process_url(&wrapped).final_url, wrapped, "{host}");
+        }
     }
 
     // -- Nested/recursive unwrapping --
