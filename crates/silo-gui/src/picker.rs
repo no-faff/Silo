@@ -2,7 +2,7 @@ use adw::prelude::*;
 use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config};
 use silo_core::rule::{Gone, Route};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::rc::Rc;
 
@@ -161,15 +161,11 @@ pub fn show(
 
     let app_for_settings = app.clone();
     let close_on_focus_loss = Rc::new(RefCell::new(CloseOnFocusLoss::default()));
-    let state = close_on_focus_loss.clone();
-    settings_btn.connect_clicked(move |button| {
-        let settings = crate::settings::present_open(&app_for_settings).unwrap_or_else(|| {
+    settings_btn.connect_clicked(move |_| {
+        if crate::settings::present_open(&app_for_settings).is_none() {
             let config = config::load();
             let browsers = silo_core::browser::discover_with_config(&config);
-            crate::settings::show(&app_for_settings, &config, &browsers)
-        });
-        if let Some(picker) = button.root().and_downcast::<adw::ApplicationWindow>() {
-            stay_for_settings(&app_for_settings, &picker, &state, &settings);
+            crate::settings::show(&app_for_settings, &config, &browsers);
         }
     });
     header.pack_end(&settings_btn);
@@ -243,7 +239,7 @@ pub fn show(
     let content_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
-    let banner = gone.map(|missing| gone_banner(app, missing, &close_on_focus_loss));
+    let banner = gone.map(|missing| gone_banner(app, missing));
     if let Some(banner) = &banner {
         content_box.append(&banner.widget);
     }
@@ -374,6 +370,8 @@ pub fn show(
     window.set_modal(true);
     window.present();
 
+    stay_for_settings(app, &window, &close_on_focus_loss);
+
     // Close when another window takes focus. This watches the toplevel's
     // FOCUSED state rather than the window's is-active property: dragging
     // a resize edge clears is-active for the length of the drag while the
@@ -422,7 +420,6 @@ pub fn show(
 fn gone_banner(
     app: &adw::Application,
     missing: Missing,
-    close_on_focus_loss: &Rc<RefCell<CloseOnFocusLoss>>,
 ) -> Banner {
     // plain text: a pattern may hold an "&"
     let widget = adw::Banner::builder().use_markup(false).revealed(true).build();
@@ -431,18 +428,14 @@ fn gone_banner(
 
     let app = app.clone();
     let about = gone.clone();
-    let state = close_on_focus_loss.clone();
-    widget.connect_button_clicked(move |banner| {
+    widget.connect_button_clicked(move |_| {
         let gone = about.borrow().clone();
-        let settings = match gone {
+        match gone {
             Gone::Rule { pattern, browser, .. } => {
                 crate::settings::edit_rule(&app, &pattern, &browser)
             }
             Gone::Fallback { .. } => crate::settings::show_rules_page(&app),
         };
-        if let Some(picker) = banner.root().and_downcast::<adw::ApplicationWindow>() {
-            stay_for_settings(&app, &picker, &state, &settings);
-        }
     });
     Banner {
         widget,
@@ -763,8 +756,8 @@ fn refresh(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
     gtk::glib::idle_add_local_once(move || adjustment.set_value(scroll));
 }
 
-/// Whether the picker closes when another window takes focus. It stays while a
-/// Settings window it opened is up.
+/// Whether the picker closes when another window takes focus. It stays while any
+/// Silo Settings window is up.
 #[derive(Default)]
 struct CloseOnFocusLoss {
     had_focus: bool,
@@ -782,14 +775,15 @@ impl CloseOnFocusLoss {
         self.settings_up = true;
     }
 
-    /// Takes whether another Settings window is up. True when the picker is to
-    /// come forward.
-    fn settings_gone(&mut self, any_left: bool) -> bool {
+    /// Takes whether another Settings window is up and whether the picker has
+    /// focus now. True when the picker is to come forward.
+    fn settings_gone(&mut self, any_left: bool, focused: bool) -> bool {
         if any_left || !self.settings_up {
             return false;
         }
-        // it may come forward without focus, and is not to close at once
-        *self = CloseOnFocusLoss::default();
+        // it may come forward without focus, and is not to close at once. One
+        // that has focus already is not told of it again
+        *self = CloseOnFocusLoss { had_focus: focused, settings_up: false };
         true
     }
 }
@@ -801,16 +795,44 @@ fn row_of(entries: &[BrowserEntry], entry: &BrowserEntry) -> Option<usize> {
         .position(|b| b.answers_to(&entry.desktop_file, entry.profile_args.as_deref()))
 }
 
-/// Holds `picker` open while `settings`, which it opened, is up, and brings it
-/// forward once no Settings window is left.
+/// Holds `picker` open while any Silo Settings window is up, one that was
+/// open before it or one opened since, and brings it forward once none is left.
 fn stay_for_settings(
     app: &adw::Application,
     picker: &adw::ApplicationWindow,
     state: &Rc<RefCell<CloseOnFocusLoss>>,
-    settings: &adw::PreferencesWindow,
+) {
+    let watch = {
+        let (picker, state) = (picker.downgrade(), state.clone());
+        move |app: &adw::Application, window: &gtk::Window| {
+            if window.is::<adw::PreferencesWindow>() {
+                watch_settings(app, &picker, &state, window);
+            }
+        }
+    };
+    for window in app.windows() {
+        watch(app, &window);
+    }
+    let app_for_added = app.clone();
+    let added = app.connect_window_added(move |_, window| watch(&app_for_added, window));
+    // the application outlives the picker
+    let added = Cell::new(Some(added));
+    let app = app.clone();
+    picker.connect_unrealize(move |_| {
+        if let Some(added) = added.take() {
+            app.disconnect(added);
+        }
+    });
+}
+
+fn watch_settings(
+    app: &adw::Application,
+    picker: &gtk::glib::WeakRef<adw::ApplicationWindow>,
+    state: &Rc<RefCell<CloseOnFocusLoss>>,
+    settings: &gtk::Window,
 ) {
     state.borrow_mut().settings_opened();
-    let (app, picker, state) = (app.clone(), picker.downgrade(), state.clone());
+    let (app, picker, state) = (app.clone(), picker.clone(), state.clone());
     // a destroyed window does not emit destroy while anything still holds it,
     // but it is always unrealized
     settings.connect_unrealize(move |_| {
@@ -822,14 +844,13 @@ fn stay_for_settings(
                 return;
             };
             // Settings is sometimes replaced by a new window
-            let left = app
-                .windows()
-                .into_iter()
-                .find_map(|w| w.downcast::<adw::PreferencesWindow>().ok());
-            if state.borrow_mut().settings_gone(left.is_some()) {
+            let any_left = app.windows().iter().any(|w| w.is::<adw::PreferencesWindow>());
+            let focused = picker
+                .surface()
+                .and_downcast::<gtk::gdk::Toplevel>()
+                .is_some_and(|t| t.state().contains(gtk::gdk::ToplevelState::FOCUSED));
+            if state.borrow_mut().settings_gone(any_left, focused) {
                 picker.present();
-            } else if let Some(left) = left {
-                stay_for_settings(&app, &picker, &state, &left);
             }
         });
     });
@@ -900,18 +921,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_picker_stays_while_a_settings_window_it_opened_is_up() {
+    fn the_picker_stays_while_a_settings_window_is_up() {
         let mut close = CloseOnFocusLoss::default();
         assert!(!close.focus(true));
         close.settings_opened();
         assert!(!close.focus(false), "closed as Settings took focus");
-        assert!(!close.settings_gone(true), "came forward with one still up");
+        assert!(!close.settings_gone(true, false), "came forward with one still up");
         assert!(!close.focus(false), "closed with one still up");
-        assert!(close.settings_gone(false), "did not come forward");
+        assert!(close.settings_gone(false, false), "did not come forward");
         assert!(!close.focus(false), "closed before it had focus again");
         assert!(!close.focus(true));
         assert!(close.focus(false), "stays open for good");
-        assert!(!close.settings_gone(false), "came forward twice");
+        assert!(!close.settings_gone(false, false), "came forward twice");
+
+        // Settings closed while the picker had focus already
+        close.settings_opened();
+        assert!(close.settings_gone(false, true));
+        assert!(close.focus(false), "a click elsewhere left it open");
     }
 
     #[test]
