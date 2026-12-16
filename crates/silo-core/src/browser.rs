@@ -278,8 +278,9 @@ fn named_data_dir(exec: &str) -> Option<Option<std::path::PathBuf>> {
     let words = shlex::split(exec).unwrap_or_default();
     let value = words
         .iter()
+        .rev()
         .find_map(|w| w.strip_prefix("--user-data-dir="))
-        .or_else(|| words.iter().find_map(|w| w.strip_prefix("CHROME_USER_DATA_DIR=")))?;
+        .or_else(|| words.iter().rev().find_map(|w| w.strip_prefix("CHROME_USER_DATA_DIR=")))?;
     let path = std::path::PathBuf::from(value);
     Some(path.is_absolute().then_some(path))
 }
@@ -1425,6 +1426,14 @@ mod tests {
         ] {
             let de = chromium_entry("chromium-work.desktop", &format!("/usr/bin/chromium {flag} %U"));
             assert_eq!(opens(&de, home), ["one entry"], "{flag}");
+        }
+        // given twice, the last is the one the browser and env use
+        for line in [
+            format!("/usr/bin/chromium --user-data-dir=/nowhere \"--user-data-dir={full}\" %U"),
+            format!("env CHROME_USER_DATA_DIR=/nowhere \"CHROME_USER_DATA_DIR={full}\" /usr/bin/chromium %U"),
+        ] {
+            let de = chromium_entry("chromium-work.desktop", &line);
+            assert_eq!(opens(&de, home), [dir_args("'Profile 2'")], "{line}");
         }
         // Chromium reads a value only after =, so this uses its own folder
         let spaced = format!("/usr/bin/chromium --user-data-dir \"{full}\" %U");
