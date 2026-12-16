@@ -5,45 +5,129 @@ BINARY_NAME="silo"
 DESKTOP_FILE="com.nofaff.Silo.desktop"
 INSTALL_DIR="${HOME}/.local/bin"
 DESKTOP_DIR="${HOME}/.local/share/applications"
-CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/silo"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+CONFIG_DIR="${CONFIG_HOME}/silo"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
+HOST_LIB_DIR="${HOME}/.local/lib/silo"
+# the folders install.sh writes the extension's helper manifest to
+MANIFEST_DIRS=("${HOME}/.mozilla/native-messaging-hosts")
+PROGRAM="${INSTALL_DIR}/${BINARY_NAME}"
 
 echo "Uninstalling Silo..."
 
+# ask about the settings first, then remove
+delete_config=no
+if [ -d "${CONFIG_DIR}" ]; then
+    if read -rp "Delete config and rules in ${CONFIG_DIR}? [y/N] " answer; then
+        if [[ "${answer}" =~ ^[Yy]$ ]]; then
+            delete_config=yes
+        else
+            echo "Config kept."
+        fi
+    else
+        echo ""
+        echo "No answer was given, so Silo's settings and rules are kept in ${CONFIG_DIR}."
+    fi
+fi
+
+# The program does the whole job and reports it. One from before 1.4.1 does
+# not know the option and would open a window, and one that no longer starts
+# can't do the job: for both, the steps below do it.
+if [ -x "${PROGRAM}" ] && grep -qaF -- '--keep-config' "${PROGRAM}" \
+    && "${PROGRAM}" --can-uninstall >/dev/null 2>&1; then
+    status=0
+    if [ "${delete_config}" = yes ]; then
+        "${PROGRAM}" --uninstall || status=$?
+        rm -rf "${CONFIG_DIR}"
+    else
+        "${PROGRAM}" --uninstall --keep-config || status=$?
+    fi
+    exit "${status}"
+fi
+
+# Whether a desktop file of this name is there to be opened
+installed() {
+    local dirs dir
+    dirs="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    dirs="${DATA_HOME}:${dirs}:${HOME}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share"
+    local IFS=:
+    for dir in ${dirs}; do
+        if [ -n "${dir}" ] && [ -f "${dir}/applications/$1" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # restore previous default browser if Silo is currently the default
 current=$(xdg-settings get default-web-browser 2>/dev/null || true)
+# xdg-settings passes over a default whose program has gone, so when Silo's
+# entry no longer starts one, what mimeapps.list records is what counts
+entry="${DESKTOP_DIR}/${DESKTOP_FILE}"
+started=""
+if [ -f "${entry}" ]; then
+    started=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "${entry}" | head -1)
+fi
+if [ "${current}" != "${DESKTOP_FILE}" ] && ! command -v "${started}" >/dev/null 2>&1; then
+    for list in "${CONFIG_HOME}/mimeapps.list" "${DATA_HOME}/applications/mimeapps.list"; do
+        [ -f "${list}" ] || continue
+        listed=$(awk -F= '/^\[/ { defaults = ($0 == "[Default Applications]") }
+            defaults && $1 ~ /^x-scheme-handler\/https?$/ { split($2, ids, ";"); print ids[1]; exit }' "${list}")
+        if [ -n "${listed}" ]; then
+            if [ "${listed}" = "${DESKTOP_FILE}" ]; then
+                current="${DESKTOP_FILE}"
+            fi
+            break
+        fi
+    done
+fi
 if [ "${current}" = "${DESKTOP_FILE}" ]; then
     previous=""
     if [ -f "${CONFIG_FILE}" ]; then
         # pull previous_default_browser from config without needing jq
         previous=$(grep -o '"previous_default_browser"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" \
-            | head -1 | sed 's/.*:.*"\(.*\)"/\1/')
+            | head -1 | sed 's/.*:.*"\(.*\)"/\1/' || true)
     fi
 
-    if [ -n "${previous}" ]; then
-        echo "Restoring default browser to ${previous}"
-        xdg-settings set default-web-browser "${previous}" 2>/dev/null || true
-    else
+    if [ -z "${previous}" ]; then
         echo "No previous default browser recorded."
         echo "Set one manually: xdg-settings set default-web-browser <name>.desktop"
+    elif installed "${previous}"; then
+        echo "Restoring default browser to ${previous}"
+        xdg-settings set default-web-browser "${previous}" 2>/dev/null \
+            || echo "Set one manually: xdg-settings set default-web-browser <name>.desktop"
+    else
+        echo "${previous}, your default browser before Silo, is no longer installed. Choose a default browser in your system's settings, or run: xdg-settings set default-web-browser <browser>.desktop"
     fi
 fi
 
-rm -f "${INSTALL_DIR}/${BINARY_NAME}"
-rm -f "${DESKTOP_DIR}/${DESKTOP_FILE}"
-rm -rf "${HOME}/.local/lib/silo"
-rm -f "${HOME}/.mozilla/native-messaging-hosts/com.nofaff.silo.json"
+rm -f "${PROGRAM}"
+
+for data in "${DATA_HOME}" "${HOME}/.local/share"; do
+    rm -f "${data}/applications/${DESKTOP_FILE}"
+    rm -f "${data}/icons/hicolor/128x128/apps/com.nofaff.Silo.png"
+done
+for list in "${CONFIG_HOME}/mimeapps.list" "${DATA_HOME}/applications/mimeapps.list" "${DESKTOP_DIR}/mimeapps.list"; do
+    if [ -f "${list}" ]; then
+        # take Silo out of each line that names it, and drop a line left empty
+        sed -i --follow-symlinks '/com\.nofaff\.Silo\.desktop/{s/com\.nofaff\.Silo\.desktop;\{0,1\}//g;/=$/d}' "${list}"
+    fi
+done
+
+for folder in "${MANIFEST_DIRS[@]}"; do
+    manifest="${folder}/com.nofaff.silo.json"
+    # a manifest that starts something else is not ours to remove
+    if [ -f "${manifest}" ] && grep -qF "\"${HOST_LIB_DIR}/" "${manifest}"; then
+        rm -f "${manifest}"
+    fi
+done
+rm -rf "${HOST_LIB_DIR}"
 update-desktop-database "${DESKTOP_DIR}" 2>/dev/null || true
 
-# ask before deleting config
-if [ -d "${CONFIG_DIR}" ]; then
-    read -rp "Delete config and rules in ${CONFIG_DIR}? [y/N] " answer
-    if [[ "${answer}" =~ ^[Yy]$ ]]; then
-        rm -rf "${CONFIG_DIR}"
-        echo "Config deleted."
-    else
-        echo "Config kept."
-    fi
+if [ "${delete_config}" = yes ]; then
+    rm -rf "${CONFIG_DIR}"
+    echo "Config deleted."
 fi
 
 echo "Silo uninstalled."

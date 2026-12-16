@@ -1672,85 +1672,71 @@ pub fn show_on_page(
 
     let uninstall_page = adw::PreferencesPage::builder()
         .title("Uninstall")
+        .name("uninstall")
         .icon_name("user-trash-symbolic")
         .build();
 
-    let previous_browser_name = config.previous_default_browser.as_deref()
-        .and_then(|desktop_file| {
-            silo_core::desktop::find_by_id(desktop_file)
-                .map(|entry| entry.name)
-        });
+    // What uninstalling would do as things are now, which the page and the
+    // confirmation both say
+    fn current_choice() -> silo_core::uninstall::Choice {
+        let (config, found) = crate::app::load_config_and_detect();
+        let current = silo_core::register::default_to_replace();
+        silo_core::uninstall::choice(&config, current.as_deref(), found)
+    }
 
-    let (uninstall_description, uninstall_subtitle) = match &previous_browser_name {
-        Some(name) => (
-            format!("This removes Silo from your system and restores {name} as your default browser."),
-            format!("Remove Silo and restore {name} as your default browser"),
-        ),
-        None => (
-            "This removes Silo from your system. Your default browser was not recorded, so you may need to set one manually afterwards.".to_string(),
-            "Remove Silo from your system".to_string(),
-        ),
-    };
-
-    let uninstall_group = adw::PreferencesGroup::builder()
-        .description(&uninstall_description)
-        .build();
+    // Filled in when the page is shown: finding the answer asks the system
+    // and reads every browser
+    let uninstall_group = adw::PreferencesGroup::new();
 
     let uninstall_row = adw::ActionRow::builder()
         .use_markup(false)
         .title("Uninstall Silo")
-        .subtitle(&uninstall_subtitle)
         .activatable(true)
         .build();
     uninstall_row.add_prefix(&gtk::Image::from_icon_name("user-trash-symbolic"));
 
     let window_for_uninstall = window.clone();
-    let prev_name_for_uninstall = previous_browser_name.clone();
     uninstall_row.connect_activated(move |_| {
-        let confirm_body = match &prev_name_for_uninstall {
-            Some(name) => format!("This will remove Silo, its config and rules and restore {name} as your default browser."),
-            None => "This will remove Silo, its config and rules. You may need to set a default browser manually afterwards.".to_string(),
-        };
-
         let dialog = adw::AlertDialog::builder()
             .heading("Uninstall Silo?")
-            .body(&confirm_body)
+            .body(silo_core::uninstall::confirm_body(&current_choice()))
             .build();
         dialog.add_responses(&[("cancel", "Cancel"), ("uninstall", "Uninstall")]);
         dialog.set_response_appearance("uninstall", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
 
         let win = window_for_uninstall.clone();
-        let prev_name = prev_name_for_uninstall.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "uninstall" {
-                match silo_core::register::uninstall() {
-                    Ok(()) => {
-                        eprintln!("silo: uninstalled");
-                        let done_body = match &prev_name {
-                            Some(name) => format!("{name} has been restored as your default browser."),
-                            None => "You may need to set a default browser manually.".to_string(),
-                        };
+                // Setting the default can take many seconds, so it runs off
+                // this thread. The window takes no more clicks, and closing it
+                // does not stop the work
+                let hold = win.application().map(|app| app.hold());
+                win.set_sensitive(false);
+                let win = win.clone();
+                let unresponsive = win.clone();
+                when_done(
+                    std::time::Duration::from_secs(120),
+                    || silo_core::uninstall::uninstall(false),
+                    move || unresponsive.set_sensitive(true),
+                    move |report| {
+                        let _hold = hold;
+                        win.set_sensitive(true);
+                        let lines = report.lines();
+                        for line in &lines {
+                            eprintln!("silo: {line}");
+                        }
                         let done = adw::AlertDialog::builder()
-                            .heading("Silo has been uninstalled")
-                            .body(&done_body)
+                            .heading(report.heading(false).unwrap_or_default())
+                            .body(lines.join("\n\n"))
                             .build();
                         done.add_responses(&[("close", "Close")]);
                         done.connect_response(None, move |_, _| {
                             std::process::exit(0);
                         });
                         done.present(Some(&win));
-                    }
-                    Err(e) => {
-                        eprintln!("silo: uninstall failed: {e}");
-                        let err = adw::AlertDialog::builder()
-                            .heading("Uninstall failed")
-                            .body(e.to_string())
-                            .build();
-                        err.add_responses(&[("close", "Dismiss")]);
-                        err.present(Some(&win));
-                    }
-                }
+                    },
+                );
             }
         });
         dialog.present(Some(&window_for_uninstall));
@@ -1758,6 +1744,22 @@ pub fn show_on_page(
 
     uninstall_group.add(&uninstall_row);
     uninstall_page.add(&uninstall_group);
+
+    // Worked out each time the page is shown, as Silo may have been made the
+    // default, or a browser removed, since the window opened
+    {
+        let group = uninstall_group.clone();
+        let row = uninstall_row.clone();
+        window.connect_visible_page_name_notify(move |win| {
+            if win.visible_page_name().as_deref() == Some("uninstall") {
+                let choice = current_choice();
+                group.set_description(Some(&gtk::glib::markup_escape_text(
+                    &silo_core::uninstall::page_description(&choice),
+                )));
+                row.set_subtitle(&silo_core::uninstall::row_subtitle(&choice));
+            }
+        });
+    }
 
     // -- assemble window --
 

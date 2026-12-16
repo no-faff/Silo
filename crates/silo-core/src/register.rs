@@ -6,6 +6,12 @@ const DESKTOP_FILENAME: &str = "com.nofaff.Silo.desktop";
 /// Queries xdg-settings for the current default browser with a 3-second
 /// timeout. Returns the .desktop file ID or an empty string on failure.
 pub fn get_default_browser() -> String {
+    ask_default_browser().unwrap_or_default()
+}
+
+/// The same, or None when xdg-settings could not be asked, which is not the
+/// same as there being no default.
+pub fn ask_default_browser() -> Option<String> {
     Command::new("timeout")
         .args(["3", "xdg-settings", "get", "default-web-browser"])
         .output()
@@ -13,7 +19,51 @@ pub fn get_default_browser() -> String {
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+}
+
+/// The default browser as uninstalling has to see it. `asked` is what
+/// xdg-settings says, `entry_works` whether Silo's desktop entry still starts a
+/// program and `listed` the default for web links that mimeapps.list records.
+fn effective_default(asked: String, entry_works: bool, listed: Option<String>) -> String {
+    if !entry_works && listed.as_deref() == Some(DESKTOP_FILENAME) {
+        DESKTOP_FILENAME.to_string()
+    } else {
+        asked
+    }
+}
+
+/// The default for web links that a mimeapps.list records.
+fn listed_default(contents: &str) -> Option<String> {
+    let mut defaults = false;
+    contents.lines().map(str::trim).find_map(|line| {
+        if line.starts_with('[') {
+            defaults = line == "[Default Applications]";
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        let web = matches!(key.trim(), "x-scheme-handler/http" | "x-scheme-handler/https");
+        let first = value.split(';').next()?.trim();
+        (defaults && web && !first.is_empty()).then(|| first.to_string())
+    })
+}
+
+/// The default browser for uninstalling: xdg-settings' answer, or Silo when it
+/// is the recorded default and can no longer start, which xdg-settings passes
+/// over. None when xdg-settings could not be asked.
+pub fn default_to_replace() -> Option<String> {
+    let asked = ask_default_browser()?;
+    let path = crate::launcher::path_folders();
+    let entry_works = crate::desktop::find_by_id(DESKTOP_FILENAME)
+        .is_some_and(|e| !crate::launcher::program_is_missing(&e.exec, &path));
+    let lists = [
+        dirs::config_dir().map(|d| d.join("mimeapps.list")),
+        dirs::data_dir().map(|d| d.join("applications/mimeapps.list")),
+    ];
+    let listed = lists
+        .into_iter()
+        .flatten()
+        .find_map(|list| listed_default(&std::fs::read_to_string(list).ok()?));
+    Some(effective_default(asked, entry_works, listed))
 }
 
 /// Returns true if Silo is currently the default browser.
@@ -192,76 +242,53 @@ fn strip_desktop_from_mimeapps(contents: &str, desktop_filename: &str) -> String
 
 /// Removes all references to Silo from mimeapps.list files so it doesn't
 /// linger as a registered handler after uninstall.
-fn clean_mimeapps_list() {
-    let paths = [
-        dirs::config_dir().map(|d| d.join("mimeapps.list")),
-        dirs::data_dir().map(|d| d.join("applications/mimeapps.list")),
-    ];
+fn clean_mimeapps_list(data_dirs: &[PathBuf]) {
+    let paths = dirs::config_dir()
+        .into_iter()
+        .map(|d| d.join("mimeapps.list"))
+        .chain(data_dirs.iter().map(|d| d.join("applications/mimeapps.list")));
 
-    for path in paths.into_iter().flatten() {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            let cleaned = strip_desktop_from_mimeapps(&contents, DESKTOP_FILENAME);
-            let tmp = path.with_extension("list.tmp");
-            if std::fs::write(&tmp, &cleaned).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+    for path in paths {
+        clean_mimeapps_file(&path);
+    }
+}
+
+/// A file that does not name Silo is left alone. A link is written through, so
+/// that a list kept elsewhere stays linked.
+fn clean_mimeapps_file(path: &std::path::Path) {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return;
+    };
+    if let Ok(contents) = std::fs::read_to_string(&path)
+        && contents.contains(DESKTOP_FILENAME)
+    {
+        let cleaned = strip_desktop_from_mimeapps(&contents, DESKTOP_FILENAME);
+        let tmp = path.with_extension("list.tmp");
+        if std::fs::write(&tmp, &cleaned).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
         }
     }
 }
 
-/// Finds any installed browser .desktop file to use as a fallback default.
-fn find_any_browser() -> Option<String> {
-    let browsers = crate::browser::discover();
-    browsers.into_iter()
-        .map(|b| b.desktop_file)
-        .find(|f| f != DESKTOP_FILENAME)
-}
-
-/// Removes the .desktop file, restores the previous default browser,
-/// deletes config and removes the binary.
-pub fn uninstall() -> Result<(), String> {
-    let config = crate::config::load();
-
-    // restore previous default browser
-    let current = get_default_browser();
-
-    if current == DESKTOP_FILENAME {
-        // Try the recorded previous browser, otherwise find any installed browser
-        let fallback = config.previous_default_browser.clone()
-            .or_else(find_any_browser);
-
-        if let Some(ref browser) = fallback {
-            let _ = Command::new("xdg-settings")
-                .args(["set", "default-web-browser", browser])
-                .status();
+/// Removes the desktop file, the icon and Silo's lines in mimeapps.list, from
+/// the data folder Silo writes to and from ~/.local/share, where install.sh
+/// writes.
+pub(crate) fn remove_registration() {
+    let mut data_dirs: Vec<PathBuf> = dirs::data_dir().into_iter().collect();
+    if let Some(home) = dirs::home_dir() {
+        let usual = home.join(".local/share");
+        if !data_dirs.contains(&usual) {
+            data_dirs.push(usual);
         }
     }
-
-    // remove .desktop file
-    let desktop = desktop_install_path();
-    let _ = std::fs::remove_file(&desktop);
-    if let Some(parent) = desktop.parent() {
-        let _ = Command::new("update-desktop-database")
-            .arg(parent)
-            .status();
+    for data in &data_dirs {
+        let applications = data.join("applications");
+        if std::fs::remove_file(applications.join(DESKTOP_FILENAME)).is_ok() {
+            let _ = Command::new("update-desktop-database").arg(&applications).status();
+        }
+        let _ = std::fs::remove_file(data.join("icons/hicolor/128x128/apps/com.nofaff.Silo.png"));
     }
-
-    // remove Silo from mimeapps.list so it doesn't linger as a handler
-    clean_mimeapps_list();
-
-    // remove icon
-    let _ = std::fs::remove_file(icon_install_path());
-
-    // remove config file (not the entire directory)
-    let config_file = crate::config::config_path();
-    let _ = std::fs::remove_file(&config_file);
-
-    // remove the binary itself
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(&exe);
-    }
-
-    Ok(())
+    clean_mimeapps_list(&data_dirs);
 }
 
 #[cfg(test)]
@@ -273,6 +300,43 @@ mod tests {
         assert_eq!(replaced_by_silo("firefox.desktop".into()), Some("firefox.desktop".into()));
         assert_eq!(replaced_by_silo(DESKTOP_FILENAME.into()), None);
         assert_eq!(replaced_by_silo(String::new()), None);
+    }
+
+    #[test]
+    fn a_linked_list_stays_a_link_and_an_unnamed_one_is_not_rewritten() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = folder.path().join("dotfiles-mimeapps.list");
+        let link = folder.path().join("mimeapps.list");
+        std::fs::write(&real, "[Default Applications]\ntext/html=com.nofaff.Silo.desktop;a.desktop;\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        clean_mimeapps_file(&link);
+
+        assert!(link.symlink_metadata().unwrap().is_symlink(), "the link was replaced");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "[Default Applications]\ntext/html=a.desktop;\n");
+
+        let other = folder.path().join("other.list");
+        std::fs::write(&other, "no newline at the end").unwrap();
+        clean_mimeapps_file(&other);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "no newline at the end");
+    }
+
+    #[test]
+    fn a_silo_that_no_longer_starts_is_still_the_default_that_was_set() {
+        // xdg-settings names the system's own pick when Silo's program has gone
+        let listed = || Some(DESKTOP_FILENAME.to_string());
+        assert_eq!(effective_default("ff.desktop".into(), false, listed()), DESKTOP_FILENAME);
+        assert_eq!(effective_default("ff.desktop".into(), true, listed()), "ff.desktop");
+        assert_eq!(effective_default("ff.desktop".into(), false, Some("ff.desktop".into())), "ff.desktop");
+        assert_eq!(effective_default("ff.desktop".into(), false, None), "ff.desktop");
+    }
+
+    #[test]
+    fn the_recorded_default_for_web_links_is_read() {
+        let list = "[Added Associations]\nx-scheme-handler/https=b.desktop;\n\
+                    [Default Applications]\ntext/html=c.desktop\nx-scheme-handler/https=a.desktop;b.desktop;\n";
+        assert_eq!(listed_default(list).as_deref(), Some("a.desktop"));
+        assert_eq!(listed_default("[Default Applications]\ntext/html=c.desktop\n"), None);
     }
 
     #[test]

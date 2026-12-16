@@ -839,6 +839,7 @@ mod tests {
             icon: "chromium".into(),
             mime_types: Vec::new(),
             no_display: false,
+            hidden: false,
         };
         let entries = chromium_entries(
             &de,
@@ -962,6 +963,7 @@ mod tests {
             icon: String::new(),
             mime_types: vec!["x-scheme-handler/http".to_string()],
             no_display: false,
+            hidden: false,
         }
     }
 

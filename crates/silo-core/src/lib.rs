@@ -9,3 +9,4 @@ pub mod fold;
 pub mod custom;
 pub mod launcher;
 pub mod register;
+pub mod uninstall;

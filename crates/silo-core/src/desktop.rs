@@ -6,6 +6,8 @@ pub struct DesktopEntry {
     pub icon: String,
     pub mime_types: Vec<String>,
     pub no_display: bool,
+    /// Set by Hidden=true, which marks an entry as deleted.
+    pub hidden: bool,
 }
 
 impl DesktopEntry {
@@ -41,6 +43,7 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
     let mut icon = None;
     let mut mime_types = Vec::new();
     let mut no_display = false;
+    let mut hidden = false;
     let mut in_desktop_entry = false;
 
     for line in content.lines() {
@@ -74,8 +77,11 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-        } else if line == "NoDisplay=true" || line == "Hidden=true" {
+        } else if line == "NoDisplay=true" {
             no_display = true;
+        } else if line == "Hidden=true" {
+            no_display = true;
+            hidden = true;
         }
     }
 
@@ -90,6 +96,7 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
         icon: icon.unwrap_or_default(),
         mime_types,
         no_display,
+        hidden,
     })
 }
 

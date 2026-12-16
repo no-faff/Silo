@@ -9,6 +9,19 @@ pub const APP_ID: &str = "com.nofaff.Silo";
 /// Uses HANDLES_COMMAND_LINE rather than HANDLES_OPEN because the latter
 /// mangles URLs into gio::File paths.
 pub fn run() -> gtk::glib::ExitCode {
+    // Before the application exists: a running Silo would be handed the
+    // command and show Settings, and uninstalling needs no display
+    let args: Vec<String> =
+        std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    // uninstall.sh asks this to learn whether the installed program can run
+    // and uninstall itself
+    if args == ["--can-uninstall"] {
+        return gtk::glib::ExitCode::SUCCESS;
+    }
+    if let Some(keep_config) = uninstall_requested(&args) {
+        return uninstall(keep_config);
+    }
+
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
@@ -17,6 +30,33 @@ pub fn run() -> gtk::glib::ExitCode {
     app.connect_command_line(on_command_line);
 
     app.run()
+}
+
+/// Whether the arguments ask for Silo to be uninstalled, and if so whether to
+/// keep the settings. Only when there is nothing else among them, so that no
+/// link handed to Silo can ask for it.
+fn uninstall_requested(args: &[String]) -> Option<bool> {
+    // uninstall.sh looks for this word in the program to learn whether it can
+    // uninstall itself. black_box keeps it there as text: an optimised build
+    // otherwise compares the argument without storing the word
+    let keep = std::hint::black_box("--keep-config");
+    let only_these = args.iter().all(|a| a == "--uninstall" || a == keep);
+    (only_these && args.iter().any(|a| a == "--uninstall"))
+        .then(|| args.iter().any(|a| a == keep))
+}
+
+fn uninstall(keep_config: bool) -> gtk::glib::ExitCode {
+    use std::io::Write;
+
+    let report = silo_core::uninstall::uninstall(keep_config);
+    let mut out = std::io::stdout();
+    if let Some(heading) = report.heading(keep_config) {
+        let _ = writeln!(out, "{heading}.");
+    }
+    for line in report.lines() {
+        let _ = writeln!(out, "{line}");
+    }
+    if report.failed() { gtk::glib::ExitCode::FAILURE } else { gtk::glib::ExitCode::SUCCESS }
 }
 
 fn on_command_line(
@@ -343,4 +383,21 @@ fn show_message(
     dialog.add_responses(&[("close", "Close")]);
     dialog.connect_response(None, move |_, _| on_close());
     dialog.present(parent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_uninstall_options_alone_uninstall() {
+        let asked = |args: &[&str]| {
+            uninstall_requested(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(asked(&["--uninstall"]), Some(false));
+        assert_eq!(asked(&["--uninstall", "--keep-config"]), Some(true));
+        assert_eq!(asked(&["--keep-config"]), None);
+        assert_eq!(asked(&["--uninstall", "https://example.com"]), None);
+        assert_eq!(asked(&[]), None);
+    }
 }
