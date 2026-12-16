@@ -14,7 +14,14 @@ echo "Installing Silo..."
 # program can't be written into, so copying over it fails while Silo is open
 mkdir -p "${INSTALL_DIR}"
 # where the program is a link, the file it leads to is the one replaced
-target=$(readlink -f "${INSTALL_DIR}/${BINARY_NAME}")
+if ! target=$(readlink -f "${INSTALL_DIR}/${BINARY_NAME}"); then
+    echo "Silo was not installed: ${INSTALL_DIR}/${BINARY_NAME} is a link to $(readlink "${INSTALL_DIR}/${BINARY_NAME}"), which can't be followed. Put back what it points to, or delete the link, then run ./install.sh again."
+    exit 1
+fi
+if [ -d "${target}" ]; then
+    echo "Silo was not installed: ${target} is a folder, where the program goes. Move it away, then run ./install.sh again."
+    exit 1
+fi
 trap 'rm -f "${target}.new"' EXIT
 # a Silo that is open goes on running the old program until it is closed
 still_open=no
