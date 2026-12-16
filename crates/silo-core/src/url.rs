@@ -82,18 +82,25 @@ fn try_unwrap(raw: &str) -> Option<String> {
         }
     }
 
-    // Google redirect (all regional variants: google.com, google.co.uk, etc.)
+    // Google redirect (all regional variants: google.com, google.co.uk, etc.).
+    // The destination is in q=, or in url= when q= holds no web address, as q=
+    // can be empty or hold search words. Only a web address is taken.
     if (host.starts_with("google.") || host.contains(".google.")) && parsed.path() == "/url" {
-        let inner = parsed
-            .query_pairs()
-            .find(|(k, _)| k == "q")
-            .map(|(_, v)| v.to_string())?;
-        if !inner.is_empty() {
-            return Some(inner);
-        }
+        let value = |name: &str| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.to_string())
+                .filter(|v| is_web_address(v))
+        };
+        return value("q").or_else(|| value("url"));
     }
 
     None
+}
+
+fn is_web_address(text: &str) -> bool {
+    url::Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
 /// Returns the Office document type if the URL path ends with a known
@@ -215,6 +222,39 @@ mod tests {
         let evil = "https://evilgoogle.com/url?q=https%3A%2F%2Fexample.com";
         let result = process_url(evil);
         assert!(!result.was_redirected);
+    }
+
+    #[test]
+    fn google_url_parameter_unwraps_when_q_is_missing_or_empty() {
+        for wrapped in [
+            "https://www.google.com/url?sa=t&url=https%3A%2F%2Fexample.com%2Fpage&usg=x",
+            "https://www.google.com/url?sa=t&rct=j&q=&esrc=s&url=https%3A%2F%2Fexample.com%2Fpage",
+        ] {
+            let result = process_url(wrapped);
+            assert_eq!(result.final_url, "https://example.com/page", "{wrapped}");
+            assert_eq!(result.domain, Some("example.com".to_string()), "{wrapped}");
+        }
+    }
+
+    #[test]
+    fn google_url_parameter_unwraps_beside_search_words_in_q() {
+        let result = process_url("https://www.google.com/url?q=rust+book&url=https%3A%2F%2Fexample.com%2F");
+        assert_eq!(result.final_url, "https://example.com/");
+        let both = process_url("https://www.google.com/url?q=https%3A%2F%2Fa.example&url=https%3A%2F%2Fb.example");
+        assert_eq!(both.final_url, "https://a.example");
+    }
+
+    #[test]
+    fn google_redirect_takes_only_web_addresses() {
+        for inner in ["rust+book", "www.example.com", "file%3A%2F%2F%2Fetc%2Fpasswd", "mailto%3Aa%40b.com", "--incognito"] {
+            for name in ["q", "url"] {
+                let wrapped = format!("https://www.google.com/url?{name}={inner}");
+                let result = process_url(&wrapped);
+                assert_eq!(result.final_url, wrapped);
+            }
+        }
+        let plain = process_url("https://www.google.com/url?q=HTTP%3A%2F%2Fexample.com");
+        assert_eq!(plain.final_url, "HTTP://example.com");
     }
 
     // -- Nested/recursive unwrapping --
