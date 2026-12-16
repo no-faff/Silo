@@ -144,7 +144,7 @@ pub fn page_description(choice: &Choice) -> String {
         ),
         Choice::Chosen { name, .. } => format!("{start} and makes {name} your default browser."),
         Choice::OnlyCustom => format!(
-            "{start}. Silo can't make any of your other browsers the default, so choose one in your system's settings afterwards."
+            "{start}. Silo can't make a browser you added by hand your default, and it found no other, so you will need to set a default browser yourself."
         ),
         Choice::NoBrowser => format!(
             "{start}. No other browser is installed, so links will not open until you install one."
@@ -385,7 +385,7 @@ impl Report {
                 lines.push(format!("{name} is now your default browser."));
             }
             DefaultBrowser::OnlyCustom => lines.push(
-                "Silo could not make another browser your default. Choose one in your system's settings."
+                "Silo could not make a browser you added by hand your default, and found no other, so you will need to set a default browser yourself."
                     .to_string(),
             ),
             DefaultBrowser::NoBrowser => lines.push(
@@ -484,17 +484,17 @@ mod tests {
     fn with_only_custom_browsers_each_place_says_so() {
         assert_eq!(
             page_description(&Choice::OnlyCustom),
-            "This removes Silo from your system. Silo can't make any of your other browsers the default, so choose one in your system's settings afterwards."
+            "This removes Silo from your system. Silo can't make a browser you added by hand your default, and it found no other, so you will need to set a default browser yourself."
         );
         assert_eq!(row_subtitle(&Choice::OnlyCustom), "Remove Silo from your system");
         assert_eq!(
             confirm_body(&Choice::OnlyCustom),
-            "This will remove Silo, its settings and rules, and the helper its browser extension uses. Silo can't make any of your other browsers the default, so choose one in your system's settings afterwards."
+            "This will remove Silo, its settings and rules, and the helper its browser extension uses. Silo can't make a browser you added by hand your default, and it found no other, so you will need to set a default browser yourself."
         );
         let done = report(outcome(Choice::OnlyCustom, Ok(()), Some(SILO)), None);
         assert_eq!(
             done.lines(),
-            ["Silo could not make another browser your default. Choose one in your system's settings."]
+            ["Silo could not make a browser you added by hand your default, and found no other, so you will need to set a default browser yourself."]
         );
         assert!(done.failed(), "a default is left to choose");
     }
