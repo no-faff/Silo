@@ -10,7 +10,8 @@ pub struct BrowserEntry {
     pub exec: String,
     /// Args that Silo 1.2 saved for this entry, so saved settings can follow it.
     pub old_args: Vec<String>,
-    /// The profile the browser opens when not told which.
+    /// The profile the browser opens when not told which, where that is known.
+    /// A saved setting that names no profile leads here.
     pub default_profile: bool,
     /// Set when the browser's profiles could not all be read. Settings saved
     /// by Silo 1.2 are then left as they are and still lead here.
@@ -634,9 +635,14 @@ fn chromium_entries(
     profiles: Vec<(String, String)>,
     last_used: Option<String>,
 ) -> Vec<BrowserEntry> {
+    // the profile last used, or `Default`, or with neither listed the first: a
+    // saved rule that names no profile then still has one to open
+    let listed = |wanted: &str| profiles.iter().any(|(dir, _)| dir == wanted);
     let default = last_used
-        .filter(|last| profiles.iter().any(|(dir, _)| dir == last))
-        .unwrap_or_else(|| "Default".into());
+        .filter(|last| listed(last))
+        .or_else(|| listed("Default").then(|| "Default".into()))
+        .or_else(|| profiles.first().map(|(dir, _)| dir.clone()))
+        .unwrap_or_default();
     profiles
         .into_iter()
         .map(|(dir, name)| BrowserEntry {
@@ -1461,6 +1467,18 @@ mod tests {
         assert_eq!(default_of(&mixed, None), ["Chromium - Me"]);
         assert_eq!(default_of(&mixed, Some("")), ["Chromium - Me"]);
         assert_eq!(default_of(&mixed, Some("System Profile")), ["Chromium - Me"]);
+    }
+
+    #[test]
+    fn with_no_last_used_and_no_default_folder_the_first_profile_is_the_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".config/chromium", &[("Profile 1", "One"), ("Profile 2", "Two")], None);
+        let defaults: Vec<String> = expanded(&chromium_entry("chromium.desktop", "chromium %U"), dir.path())
+            .into_iter()
+            .filter(|e| e.default_profile)
+            .map(|e| e.display_name)
+            .collect();
+        assert_eq!(defaults, ["Chromium - One"]);
     }
 
     #[test]
