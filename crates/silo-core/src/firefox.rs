@@ -80,13 +80,14 @@ pub fn install_of(exec: &str) -> Install {
     // /snap/bin, or /var/lib/snapd/snap/bin on Fedora, Arch and others. The
     // command there is the snap's name, or name.app, and may be one word of a
     // shell command that is itself one token
-    if let Some(name) = tokens
-        .iter()
-        .find_map(|t| t.split_once("/snap/bin/"))
-        .and_then(|(_, after)| {
-            after.split(|c: char| c == '.' || c == '"' || c == '\'' || c.is_whitespace()).next()
-        })
-    {
+    let snap = tokens.iter().find_map(|t| {
+        let (_, after) = t.split_once("/snap/bin/")?;
+        let name = after.split(|c: char| c == '.' || c == '"' || c == '\'' || c.is_whitespace()).next()?;
+        // a snap's name, which the rest of a PATH setting is not
+        let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        (is_name && !name.is_empty()).then_some(name)
+    });
+    if let Some(name) = snap {
         return Install::Snap(name.to_string());
     }
 
@@ -763,6 +764,14 @@ Locked=1
         ] {
             assert_eq!(install_of(exec), Install::Snap("firefox".into()), "{exec}");
         }
+    }
+
+    #[test]
+    fn a_path_setting_that_names_snaps_folder_is_not_a_snap() {
+        let exec = "env PATH=/snap/bin/:/usr/bin brave %U";
+        assert_eq!(install_of(exec), Install::Native);
+        let exec = "env PATH=/snap/bin/:/usr/bin /snap/bin/brave %U";
+        assert_eq!(install_of(exec), Install::Snap("brave".into()));
     }
 
     #[test]
