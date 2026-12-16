@@ -131,16 +131,8 @@ fn handle_url(app: &adw::Application, url: &str) {
 
     // For file URLs, derive heading, hint and rule pattern from the file path
     let (heading, hint, rule_pattern, rule_domain) = if is_file_url {
-        let path = std::path::Path::new(processed.path.as_str());
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Local file");
-        let ext = path.extension().and_then(|e| e.to_str());
-        let heading = ext.map(|e| format!(".{e} files"));
-        let hint = format!("Choose a browser to open {filename}. Esc to close.");
-        let pattern = ext.map(|e| format!("ext:{e}")).unwrap_or_default();
-        (heading, Some(hint), Some(pattern), String::new())
+        let text = silo_core::url::file_text(&processed);
+        (text.heading, Some(text.hint), Some(text.rule_pattern), String::new())
     } else {
         let domain = processed.domain.as_deref().unwrap_or("").to_string();
         (Some(domain.clone()), None, None, domain)

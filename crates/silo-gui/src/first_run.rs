@@ -32,16 +32,8 @@ pub fn show(app: &adw::Application, url: Option<String>) {
             crate::app::show_error_dialog(app, "Cannot open link", &format!("Received a malformed URL:\n\n{url}"));
         } else {
             let (heading, hint, rule_pattern) = if is_file_url {
-                let path = std::path::Path::new(processed.path.as_str());
-                let filename = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Local file");
-                let ext = path.extension().and_then(|e| e.to_str());
-                let heading = ext.map(|e| format!(".{e} files"));
-                let hint = format!("Choose a browser to open {filename}. Esc to close.");
-                let pattern = ext.map(|e| format!("ext:{e}")).unwrap_or_default();
-                (heading, Some(hint), Some(pattern))
+                let text = silo_core::url::file_text(&processed);
+                (text.heading, Some(text.hint), Some(text.rule_pattern))
             } else {
                 (processed.domain.as_deref().map(|s| s.to_string()), None, None)
             };

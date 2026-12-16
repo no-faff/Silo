@@ -123,6 +123,45 @@ fn is_web_address(text: &str) -> bool {
     (lower.starts_with("http://") || lower.starts_with("https://")) && url::Url::parse(text).is_ok()
 }
 
+/// What the picker says about a local file, and the rule its "Always" saves.
+#[derive(Debug)]
+pub struct FileText {
+    pub heading: Option<String>,
+    pub hint: String,
+    pub rule_pattern: String,
+}
+
+pub fn file_text(processed: &ProcessedUrl) -> FileText {
+    // the name as it is on disk: `processed.path` is encoded and in lower case
+    let on_disk = url::Url::parse(&processed.final_url)
+        .ok()
+        .and_then(|u| u.to_file_path().ok());
+    let path = on_disk
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new(processed.path.as_str()));
+    let filename = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    // an extension the read form cannot match or the rule dialog would refuse,
+    // such as one holding a # or a space, is saved encoded
+    let saved = ext.clone().map(|ext| {
+        let pattern = format!("ext:{ext}");
+        let usable = crate::rule::url_matches("", &processed.path, &pattern)
+            && crate::rule::pattern_problem(&pattern).is_none();
+        match std::path::Path::new(processed.path.as_str()).extension() {
+            Some(encoded) if !usable => encoded.to_string_lossy().into_owned(),
+            _ => ext,
+        }
+    });
+    FileText {
+        heading: ext.as_ref().map(|e| format!(".{e} files")),
+        hint: format!(
+            "Choose a browser to open {}. Esc to close.",
+            filename.as_deref().unwrap_or("Local file")
+        ),
+        rule_pattern: saved.map(|e| format!("ext:{e}")).unwrap_or_default(),
+    }
+}
+
 /// Returns the Office document type if the URL path ends with a known
 /// Office file extension.
 fn detect_office_document(path: &str) -> Option<OfficeDocType> {
@@ -412,6 +451,60 @@ mod tests {
     fn non_office_url() {
         let result = process_url("https://github.com/readme.md");
         assert_eq!(result.office_doc, None);
+    }
+
+    // -- what the picker says about a local file --
+
+    fn file(url: &str) -> FileText {
+        file_text(&process_url(url))
+    }
+
+    #[test]
+    fn a_local_file_is_named_as_it_is_on_disk() {
+        let text = file("file:///home/a/My%20File.PDF");
+        assert_eq!(text.hint, "Choose a browser to open My File.PDF. Esc to close.");
+        assert_eq!(text.heading.as_deref(), Some(".pdf files"));
+        assert_eq!(text.rule_pattern, "ext:pdf");
+    }
+
+    #[test]
+    fn an_accented_extension_is_shown_and_saved_in_its_own_letters() {
+        let text = file("file:///home/a/x.R%C3%A9sum%C3%A9");
+        assert_eq!(text.hint, "Choose a browser to open x.Résumé. Esc to close.");
+        assert_eq!(text.heading.as_deref(), Some(".résumé files"));
+        assert_eq!(text.rule_pattern, "ext:résumé");
+    }
+
+    #[test]
+    fn the_saved_file_rule_matches_the_file_and_can_be_edited() {
+        for url in [
+            "file:///home/a/x.r%C3%A9sum%C3%A9",
+            "file:///home/a/notes.my%20file",
+            "file:///home/a/odd.a%23b",
+            "file:///home/a/odd.a%3Fb",
+            "file:///home/a/x.caf%E9",
+            "file:///home/a/page.html",
+        ] {
+            let processed = process_url(url);
+            let pattern = file_text(&processed).rule_pattern;
+            assert!(crate::rule::url_matches("", &processed.path, &pattern), "{pattern} for {url}");
+            assert_eq!(crate::rule::pattern_problem(&pattern), None, "{pattern} for {url}");
+        }
+    }
+
+    #[test]
+    fn the_heading_is_read_even_when_the_rule_is_saved_encoded() {
+        let text = file("file:///home/a/notes.my%20file");
+        assert_eq!(text.heading.as_deref(), Some(".my file files"));
+        assert_eq!(text.rule_pattern, "ext:my%20file");
+    }
+
+    #[test]
+    fn a_file_with_no_extension_has_no_heading_and_no_rule() {
+        let text = file("file:///home/a/Make%20File");
+        assert_eq!(text.hint, "Choose a browser to open Make File. Esc to close.");
+        assert_eq!(text.heading, None);
+        assert_eq!(text.rule_pattern, "");
     }
 
     // -- helpers --
