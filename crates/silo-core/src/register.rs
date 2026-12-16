@@ -54,7 +54,14 @@ pub fn default_to_replace() -> Option<String> {
     let asked = ask_default_browser()?;
     let path = crate::launcher::path_folders();
     let entry_works = crate::desktop::find_by_id(DESKTOP_FILENAME)
-        .is_some_and(|e| !crate::launcher::program_is_missing(&e.exec, &path));
+        .and_then(|e| entry_program(&e.exec))
+        .is_some_and(|program| {
+            if program.contains('/') {
+                std::path::Path::new(&program).exists()
+            } else {
+                crate::launcher::find_on_path(&program, &path).is_some()
+            }
+        });
     let lists = [
         dirs::config_dir().map(|d| d.join("mimeapps.list")),
         dirs::data_dir().map(|d| d.join("applications/mimeapps.list")),
@@ -101,6 +108,37 @@ pub(crate) fn current_program() -> std::io::Result<PathBuf> {
     std::env::current_exe().map(without_replaced_mark)
 }
 
+/// The program an Exec line of Silo's starts: what `exec_word` wrote, read
+/// back.
+fn entry_program(exec: &str) -> Option<String> {
+    let value = exec.replace("\\\\", "\\");
+    let mut words = shlex::split(&value)?.into_iter();
+    let first = words.next()?;
+    let program = if first == "env" { words.next()? } else { first };
+    Some(program.replace("%%", "%"))
+}
+
+/// The start of an Exec line that runs `program`, quoted and escaped as the
+/// desktop entry specification asks. Such a path is put behind `env`, as
+/// xdg-settings reads the line's first word without its quotes and will not
+/// set a default whose first word is no program.
+fn exec_word(program: &std::path::Path) -> String {
+    let path = program.display().to_string().replace('%', "%%");
+    if !path.contains(|c: char| " \t\n\"'\\><~|&;$*?#()`".contains(c)) {
+        return if path.contains('%') { format!("env {path}") } else { path };
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        if "\"`$\\".contains(c) {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    // the file's own escaping of a value takes one backslash of each pair
+    format!("env {}", quoted.replace('\\', "\\\\"))
+}
+
 /// Installs the icon and a launcher-only .desktop file (no MimeType) so
 /// Silo shows in the app launcher before the user sets it as default.
 pub fn install_launcher_entry() {
@@ -134,7 +172,7 @@ pub fn install_launcher_entry() {
          Type=Application\n\
          Categories=Network;Utility;\n\
          StartupNotify=false\n",
-        binary.display()
+        exec_word(&binary)
     );
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -164,7 +202,7 @@ pub fn install_desktop_file() -> Result<(), String> {
          Categories=Network;Utility;\n\
          MimeType=x-scheme-handler/http;x-scheme-handler/https;\n\
          StartupNotify=false\n",
-        binary.display()
+        exec_word(&binary)
     );
 
     let dest = desktop_install_path();
@@ -365,6 +403,24 @@ mod tests {
         let odd = folder.path().join("silo (deleted)");
         std::fs::write(&odd, "").unwrap();
         assert_eq!(without_replaced_mark(odd.clone()), odd, "a file of that name");
+    }
+
+    #[test]
+    fn a_program_in_a_folder_with_a_space_is_one_word_of_the_exec_line() {
+        let word = |p: &str| exec_word(std::path::Path::new(p));
+        assert_eq!(word("/home/a/.local/bin/silo"), "/home/a/.local/bin/silo");
+        assert_eq!(word("/home/a/My Apps/silo"), "env \"/home/a/My Apps/silo\"");
+        // escaped for the quoting, and each backslash again for the file
+        assert_eq!(word("/a/$x/silo"), "env \"/a/\\\\$x/silo\"");
+        assert_eq!(word("/a/50%/silo"), "env /a/50%%/silo");
+    }
+
+    #[test]
+    fn silo_reads_back_the_program_it_wrote() {
+        for path in ["/b/silo", "/a/My Apps/silo", "/a/$x/silo", "/a/50%/silo", "/a/q\"b\\c/silo"] {
+            let exec = format!("{} %u", exec_word(std::path::Path::new(path)));
+            assert_eq!(entry_program(&exec).as_deref(), Some(path), "{exec}");
+        }
     }
 
     #[test]

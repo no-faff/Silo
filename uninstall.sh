@@ -67,7 +67,8 @@ current=$(xdg-settings get default-web-browser 2>/dev/null || true)
 entry="${DESKTOP_DIR}/${DESKTOP_FILE}"
 started=""
 if [ -f "${entry}" ]; then
-    started=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "${entry}" | head -1)
+    # Silo's own line: the program, behind env where its path needs quoting
+    started=$(sed -n -e 's/^Exec=env /Exec=/' -e 's/^Exec="\([^"]*\)".*/\1/p' -e 's/^Exec=\([^" ][^ ]*\).*/\1/p' "${entry}" | head -1)
 fi
 if [ "${current}" != "${DESKTOP_FILE}" ] && ! command -v "${started}" >/dev/null 2>&1; then
     for list in "${CONFIG_HOME}/mimeapps.list" "${DATA_HOME}/applications/mimeapps.list"; do

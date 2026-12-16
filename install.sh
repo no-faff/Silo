@@ -31,7 +31,11 @@ else
     echo "Error: could not find ${DESKTOP_FILE}"
     exit 1
 fi
-sed "s|^Exec=silo |Exec=${INSTALL_DIR}/${BINARY_NAME} |" \
+# a path with a space in it has to be quoted to stay one word
+exec_word="${INSTALL_DIR}/${BINARY_NAME}"
+# behind env, as xdg-settings takes the line's first word without its quotes
+case "${exec_word}" in *" "*) exec_word="env \"${exec_word}\"" ;; esac
+sed "s|^Exec=silo |Exec=${exec_word} |" \
     "${DESKTOP_SRC}" > "${DESKTOP_DIR}/${DESKTOP_FILE}"
 
 # Install icon
