@@ -85,18 +85,6 @@ enum BrowserFamily {
 fn detect_family(desktop_id: &str) -> BrowserFamily {
     let id = desktop_id.to_lowercase();
 
-    let chromium_ids = [
-        "google-chrome",
-        "chromium",
-        "brave",
-        "vivaldi",
-        "microsoft-edge",
-        "opera",
-        "com.brave.browser",
-        "com.google.chrome",
-        "org.chromium.chromium",
-        "com.vivaldi.vivaldi",
-    ];
     let firefox_ids = [
         "firefox",
         "librewolf",
@@ -111,10 +99,8 @@ fn detect_family(desktop_id: &str) -> BrowserFamily {
         "mullvadbrowser",
     ];
 
-    for known in &chromium_ids {
-        if id.contains(known) {
-            return BrowserFamily::Chromium;
-        }
+    if chromium_config_dirs(&id).is_some() {
+        return BrowserFamily::Chromium;
     }
     // "zen" on its own would also match the likes of Zenmap
     if id == "zen.desktop" {
@@ -131,28 +117,37 @@ fn detect_family(desktop_id: &str) -> BrowserFamily {
 
 /// Returns (profile_directory, display_name) pairs.
 pub fn detect_chromium_profiles(local_state_path: &std::path::Path) -> Vec<(String, String)> {
+    read_local_state(local_state_path).0
+}
+
+/// The profiles a `Local State` lists, and the folder of the one a start with
+/// no profile named opens, if it says.
+fn read_local_state(local_state_path: &std::path::Path) -> (Vec<(String, String)>, Option<String>) {
+    let none = (Vec::new(), None);
     let content = match std::fs::read_to_string(local_state_path) {
         Ok(c) => c,
-        Err(_) => return Vec::new(),
+        Err(_) => return none,
     };
 
     let json: serde_json::Value = match serde_json::from_str(&content) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(_) => return none,
     };
 
     let info_cache = match json.get("profile").and_then(|p| p.get("info_cache")) {
         Some(serde_json::Value::Object(map)) => map,
-        _ => return Vec::new(),
+        _ => return none,
     };
+    let last_used = json["profile"]["last_used"].as_str().map(str::to_string);
 
-    info_cache
+    let profiles = info_cache
         .iter()
         .filter_map(|(dir, info)| {
             let name = info.get("name")?.as_str()?;
             Some((dir.clone(), name.to_string()))
         })
-        .collect()
+        .collect();
+    (profiles, last_used)
 }
 
 fn desktop_dirs() -> Vec<std::path::PathBuf> {
@@ -183,29 +178,127 @@ fn desktop_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-fn chromium_config_dirs(desktop_id: &str) -> Vec<&'static str> {
+/// The Chromium-family browsers known by their desktop IDs: a word of the ID
+/// in lower case, and the folders its profiles may be in under the config
+/// folder. The first row that matches counts, so a channel comes before the
+/// stable browser whose name it contains.
+const CHROMIUM: &[(&str, &[&str])] = &[
+    ("google-chrome-beta", &["google-chrome-beta"]),
+    ("google-chrome-unstable", &["google-chrome-unstable"]),
+    ("google-chrome-canary", &["google-chrome-canary"]),
+    ("google-chrome", &["google-chrome"]),
+    // the Flatpaks, Chrome Dev among them, use the plain folder
+    ("google.chrome", &["google-chrome"]),
+    ("brave-browser-beta", &["BraveSoftware/Brave-Browser-Beta"]),
+    ("brave-browser-dev", &["BraveSoftware/Brave-Browser-Dev"]),
+    ("brave-browser-nightly", &["BraveSoftware/Brave-Browser-Nightly"]),
+    ("brave-origin-beta", &["BraveSoftware/Brave-Origin-Beta"]),
+    ("brave-origin-dev", &["BraveSoftware/Brave-Origin-Dev"]),
+    ("brave-origin-nightly", &["BraveSoftware/Brave-Origin-Nightly"]),
+    ("brave-origin", &["BraveSoftware/Brave-Origin"]),
+    ("brave", &["BraveSoftware/Brave-Browser"]),
+    ("vivaldi-snapshot", &["vivaldi-snapshot"]),
+    ("vivaldi", &["vivaldi"]),
+    ("microsoft-edge-beta", &["microsoft-edge-beta"]),
+    ("microsoft-edge-dev", &["microsoft-edge-dev"]),
+    ("microsoft-edge-canary", &["microsoft-edge-canary"]),
+    ("microsoft-edge", &["microsoft-edge"]),
+    // the Edge Flatpak ships the beta
+    ("com.microsoft.edge", &["microsoft-edge-beta", "microsoft-edge"]),
+    ("opera-beta", &["opera-beta"]),
+    ("opera-developer", &["opera-developer"]),
+    ("opera", &["opera"]),
+    ("helium", &["net.imput.helium"]),
+    ("thorium", &["thorium"]),
+    ("yandex-browser-beta", &["yandex-browser-beta"]),
+    ("yandex-browser", &["yandex-browser"]),
+    ("chromium", &["chromium"]),
+];
+
+fn chromium_config_dirs(desktop_id: &str) -> Option<&'static [&'static str]> {
     let id = desktop_id.to_lowercase();
-    if id.contains("google-chrome") || id.contains("google.chrome") {
-        vec!["google-chrome", "google-chrome-stable"]
-    } else if id.contains("chromium") {
-        vec!["chromium"]
-    } else if id.contains("brave") {
-        vec!["BraveSoftware/Brave-Browser"]
-    } else if id.contains("vivaldi") {
-        vec!["vivaldi"]
-    } else if id.contains("microsoft-edge") {
-        vec!["microsoft-edge"]
-    } else if id.contains("opera") {
-        vec!["opera"]
-    } else {
-        vec![]
-    }
+    CHROMIUM.iter().find(|(word, _)| id.contains(word)).map(|(_, dirs)| *dirs)
+}
+
+/// The profile folder the Exec line itself names, with `--user-data-dir=` or
+/// the `CHROME_USER_DATA_DIR` variable. `None` if it names none, `Some(None)`
+/// if it names one that cannot be followed: the browser is given the words as
+/// written, so only an absolute path says which folder it uses. Chromium reads
+/// a flag's value only after `=`.
+fn named_data_dir(exec: &str) -> Option<Option<std::path::PathBuf>> {
+    let words = shlex::split(exec).unwrap_or_default();
+    let value = words
+        .iter()
+        .find_map(|w| w.strip_prefix("--user-data-dir="))
+        .or_else(|| words.iter().find_map(|w| w.strip_prefix("CHROME_USER_DATA_DIR=")))?;
+    let path = std::path::PathBuf::from(value);
+    Some(path.is_absolute().then_some(path))
+}
+
+/// Words that many browsers and folders share, so they tell nothing apart.
+const COMMON_WORDS: [&str; 8] =
+    ["browser", "chrome", "chromium", "google", "stable", "beta", "desktop", "appimage"];
+
+fn words_of(name: &str) -> impl Iterator<Item = String> {
+    name.split(['.', '-', '_', ' '])
+        .map(str::to_lowercase)
+        .filter(|w| w.len() >= 4 && !COMMON_WORDS.contains(&w.as_str()) && w != "flatpak")
+}
+
+/// The one folder under `base` that holds Chromium profiles and is named after
+/// the browser. A folder with the whole name of the desktop ID or the program
+/// comes first, then one sharing a word with either. None if no folder does or
+/// more than one, as a wrong one would open the browser in another's profile.
+fn folder_named_after(
+    desktop_id: &str,
+    exec: &str,
+    base: &std::path::Path,
+    path: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let words = shlex::split(exec).unwrap_or_default();
+    let program = words.iter().find(|w| {
+        !w.contains('=') && std::path::Path::new(w).file_name().is_some_and(|n| n != "env")
+    });
+    let linked = program
+        .and_then(|p| crate::launcher::find_on_path(p, path))
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
+    let names: Vec<String> = [
+        Some(id.into()),
+        program.and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy()),
+        linked.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|name| name.to_lowercase())
+    .collect();
+    let own: std::collections::HashSet<String> = names.iter().flat_map(|n| words_of(n)).collect();
+
+    let folders: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(base)
+        .ok()?
+        .flatten()
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .filter(|(name, _)| !CHROMIUM.iter().any(|(_, dirs)| dirs.contains(&name.as_str())))
+        .collect();
+    let only = |is_named: &dyn Fn(&str) -> bool| {
+        let mut matching = folders.iter().filter(|(name, folder)| {
+            is_named(name) && !detect_chromium_profiles(&folder.join("Local State")).is_empty()
+        });
+        let found = matching.next()?;
+        Some(matching.next().is_none().then(|| found.1.clone()))
+    };
+    // a whole name that matches settles it, even where two folders have one
+    only(&|name| names.contains(&name.to_lowercase()))
+        .or_else(|| only(&|name| words_of(name).any(|w| own.contains(&w))))
+        .flatten()
 }
 
 /// Scans .desktop file dirs and expands profiles for known browser families.
 pub fn discover() -> Vec<BrowserEntry> {
     let mut entries = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
+    let home = dirs::home_dir().unwrap_or_default();
+    let config_home = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
 
     for dir in desktop_dirs() {
         let read_dir = match std::fs::read_dir(&dir) {
@@ -219,7 +312,7 @@ pub fn discover() -> Vec<BrowserEntry> {
                 && let Some(de) = desktop::parse(&path)
                     && de.is_browser() && de.id != "com.nofaff.Silo.desktop"
                     && seen_ids.insert(de.id.clone()) {
-                        expand_entry(&de, &mut entries);
+                        expand_entry(&de, &config_home, &home, &mut entries);
                     }
         }
     }
@@ -239,31 +332,33 @@ pub(crate) fn snap_name(desktop_id: &str) -> Option<&'static str> {
     }
 }
 
-/// Builds a list of candidate paths for a Chromium `Local State` file, in the
-/// place the browser's install keeps its files: the standard config folder,
-/// the Flatpak app's own, or the Snap's own. Another install's folder is never
-/// listed, as it holds that install's profiles.
+/// Builds a list of candidate paths for a Chromium `Local State` file. A
+/// folder the Exec line names is the only one. Otherwise they are in the place
+/// the browser's install keeps its files: the standard config folder, the
+/// Flatpak app's own, or the Snap's own. Another install's folder is never
+/// listed, as it holds that install's profiles. A browser that is not known by
+/// its ID has the folder named after it, if one is.
 fn chromium_local_state_paths(
     desktop_id: &str,
     exec: &str,
     config_home: &std::path::Path,
     home: &std::path::Path,
 ) -> Vec<std::path::PathBuf> {
-    let config_dirs = chromium_config_dirs(desktop_id);
-    let join = |base: std::path::PathBuf| {
-        config_dirs
-            .iter()
-            .map(|dir_name| base.join(dir_name).join("Local State"))
-            .collect()
-    };
-
-    match firefox::install_of(desktop_id, exec) {
-        // ~/.var/app/{flatpak_id}/config/{config_dir_name}/Local State
-        firefox::Install::Flatpak(app) => join(home.join(".var/app").join(app).join("config")),
-        // ~/snap/{snap_name}/common/{config_dir_name}/Local State
-        firefox::Install::Snap(snap) => join(home.join("snap").join(snap).join("common")),
-        firefox::Install::Native => join(config_home.to_path_buf()),
+    if let Some(named) = named_data_dir(exec) {
+        return named.into_iter().map(|dir| dir.join("Local State")).collect();
     }
+    let base = match firefox::install_of(desktop_id, exec) {
+        // ~/.var/app/{flatpak_id}/config
+        firefox::Install::Flatpak(app) => home.join(".var/app").join(app).join("config"),
+        // ~/snap/{snap_name}/common
+        firefox::Install::Snap(snap) => home.join("snap").join(snap).join("common"),
+        firefox::Install::Native => config_home.to_path_buf(),
+    };
+    let folders = match chromium_config_dirs(desktop_id) {
+        Some(known) => known.iter().map(|folder| base.join(folder)).collect(),
+        None => Vec::from_iter(folder_named_after(desktop_id, exec, &base, &crate::launcher::path_folders())),
+    };
+    folders.into_iter().map(|folder| folder.join("Local State")).collect()
 }
 
 /// The entries for a Chromium-family browser's profiles. Empty if none can be
@@ -274,21 +369,24 @@ fn chromium_profile_entries(
     home: &std::path::Path,
 ) -> Vec<BrowserEntry> {
     for local_state in chromium_local_state_paths(&de.id, &de.exec, config_home, home) {
-        let profiles = detect_chromium_profiles(&local_state);
+        let (profiles, last_used) = read_local_state(&local_state);
         if !profiles.is_empty() {
-            return chromium_entries(de, profiles);
+            return chromium_entries(de, profiles, last_used);
         }
     }
     Vec::new()
 }
 
-fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
-    let home = dirs::home_dir().unwrap_or_default();
-    let config_home = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
-
+fn expand_entry(
+    de: &desktop::DesktopEntry,
+    config_home: &std::path::Path,
+    home: &std::path::Path,
+    entries: &mut Vec<BrowserEntry>,
+) {
     match detect_family(&de.id) {
-        BrowserFamily::Chromium => {
-            let found = chromium_profile_entries(de, &config_home, &home);
+        // a browser not known by its ID may still be a Chromium
+        BrowserFamily::Chromium | BrowserFamily::Unknown => {
+            let found = chromium_profile_entries(de, config_home, home);
             if found.is_empty() {
                 entries.push(single_entry(de));
             } else {
@@ -297,8 +395,8 @@ fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
         }
         BrowserFamily::Firefox => {
             let places = firefox::Places {
-                home: &home,
-                config_home: &config_home,
+                home,
+                config_home,
                 legacy_home: std::env::var("MOZ_LEGACY_HOME").is_ok_and(|v| v.starts_with('1')),
             };
             let profiles = firefox::detect(&de.id, &de.exec, &places);
@@ -317,9 +415,6 @@ fn expand_entry(de: &desktop::DesktopEntry, entries: &mut Vec<BrowserEntry>) {
                     partial: profile.partial,
                 });
             }
-        }
-        BrowserFamily::Unknown => {
-            entries.push(single_entry(de));
         }
     }
 }
@@ -350,11 +445,18 @@ pub fn apply_names(entries: &mut [BrowserEntry], config: &crate::config::Config)
     }
 }
 
-fn chromium_entries(de: &desktop::DesktopEntry, profiles: Vec<(String, String)>) -> Vec<BrowserEntry> {
+fn chromium_entries(
+    de: &desktop::DesktopEntry,
+    profiles: Vec<(String, String)>,
+    last_used: Option<String>,
+) -> Vec<BrowserEntry> {
+    let default = last_used
+        .filter(|last| profiles.iter().any(|(dir, _)| dir == last))
+        .unwrap_or_else(|| "Default".into());
     profiles
         .into_iter()
         .map(|(dir, name)| BrowserEntry {
-            default_profile: dir == "Default",
+            default_profile: dir == default,
             desktop_file: de.id.clone(),
             display_name: format!("{} - {}", de.name, name),
             icon: de.icon.clone(),
@@ -628,6 +730,7 @@ mod tests {
         let entries = chromium_entries(
             &de,
             vec![("Default".into(), "Me".into()), ("Profile 1".into(), "Work".into())],
+            None,
         );
 
         let defaults: Vec<bool> = entries.iter().map(|e| e.default_profile).collect();
@@ -680,7 +783,6 @@ mod tests {
             native,
             [
                 PathBuf::from("/home/test/.config/google-chrome/Local State"),
-                PathBuf::from("/home/test/.config/google-chrome-stable/Local State"),
             ]
         );
         let flatpak = chromium_local_state_paths(
@@ -693,7 +795,6 @@ mod tests {
             flatpak,
             [
                 PathBuf::from("/home/test/.var/app/com.google.Chrome/config/google-chrome/Local State"),
-                PathBuf::from("/home/test/.var/app/com.google.Chrome/config/google-chrome-stable/Local State"),
             ]
         );
     }
@@ -902,5 +1003,220 @@ mod tests {
         }];
         assert_eq!(names(&with_config(found(), &config)), ["Firefox", "Brave", "Work"]);
         assert_eq!(names(&with_names_and_custom(found(), &config)), ["Firefox", "Brave", "Work"]);
+    }
+
+    // -- every Chromium-family browser lists its own profiles --
+
+    fn state(home: &std::path::Path, folder: &str, profiles: &[(&str, &str)], last_used: Option<&str>) {
+        let dir = home.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache: serde_json::Map<String, serde_json::Value> = profiles
+            .iter()
+            .map(|(folder, name)| (folder.to_string(), serde_json::json!({ "name": name })))
+            .collect();
+        let mut profile = serde_json::json!({ "info_cache": cache });
+        if let Some(last_used) = last_used {
+            profile["last_used"] = last_used.into();
+        }
+        std::fs::write(dir.join("Local State"), serde_json::json!({ "profile": profile }).to_string())
+            .unwrap();
+    }
+
+    fn expanded(de: &desktop::DesktopEntry, home: &std::path::Path) -> Vec<BrowserEntry> {
+        let mut entries = Vec::new();
+        expand_entry(de, &home.join(".config"), home, &mut entries);
+        entries
+    }
+
+    /// The profile folder each entry opens, or "one entry" for a browser
+    /// listed without profiles.
+    fn opens(de: &desktop::DesktopEntry, home: &std::path::Path) -> Vec<String> {
+        expanded(de, home)
+            .into_iter()
+            .map(|e| e.profile_args.unwrap_or_else(|| "one entry".into()))
+            .collect()
+    }
+
+    fn dir_args(folder: &str) -> String {
+        format!("--profile-directory={folder}")
+    }
+
+    #[test]
+    fn each_channel_lists_the_profiles_in_its_own_folder() {
+        for (id, own, stable) in [
+            ("google-chrome-beta.desktop", "google-chrome-beta", "google-chrome"),
+            ("google-chrome-unstable.desktop", "google-chrome-unstable", "google-chrome"),
+            ("brave-browser-beta.desktop", "BraveSoftware/Brave-Browser-Beta", "BraveSoftware/Brave-Browser"),
+            ("brave-browser-nightly.desktop", "BraveSoftware/Brave-Browser-Nightly", "BraveSoftware/Brave-Browser"),
+            ("brave-origin.desktop", "BraveSoftware/Brave-Origin", "BraveSoftware/Brave-Browser"),
+            ("brave-origin-dev.desktop", "BraveSoftware/Brave-Origin-Dev", "BraveSoftware/Brave-Origin"),
+            ("vivaldi-snapshot.desktop", "vivaldi-snapshot", "vivaldi"),
+            ("microsoft-edge-dev.desktop", "microsoft-edge-dev", "microsoft-edge"),
+            ("opera-beta.desktop", "opera-beta", "opera"),
+            ("opera-developer.desktop", "opera-developer", "opera"),
+            ("yandex-browser-beta.desktop", "yandex-browser-beta", "yandex-browser"),
+            ("helium.desktop", "net.imput.helium", "chromium"),
+            ("thorium-browser.desktop", "thorium", "chromium"),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = |folder: &str| format!(".config/{folder}");
+            state(dir.path(), &config(stable), &[("Default", "A")], None);
+            state(dir.path(), &config(own), &[("Profile 7", "C")], None);
+            let de = chromium_entry(id, "/usr/bin/x %U");
+            assert_eq!(opens(&de, dir.path()), [dir_args("'Profile 7'")], "{id}");
+        }
+    }
+
+    #[test]
+    fn the_edge_flatpak_lists_its_profiles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".var/app/com.microsoft.Edge/config/microsoft-edge-beta", &[("Default", "A")], None);
+        let de = chromium_entry(
+            "com.microsoft.Edge.desktop",
+            "/usr/bin/flatpak run --command=/app/bin/edge com.microsoft.Edge @@u %U @@",
+        );
+        assert_eq!(opens(&de, dir.path()), [dir_args("Default")]);
+    }
+
+    #[test]
+    fn another_chromium_browser_is_found_by_the_name_of_its_folder() {
+        let de = chromium_entry("foo-browser.desktop", "/opt/foo/foo-browser %U");
+        let found = |folders: &[&str]| {
+            let dir = tempfile::TempDir::new().unwrap();
+            for folder in folders {
+                state(dir.path(), &format!(".config/{folder}"), &[("Default", "A")], None);
+            }
+            opens(&chromium_entry("foobar-browser.desktop", "/opt/foobar %U"), dir.path())
+        };
+        assert_eq!(found(&["foobar-browser"]), [dir_args("Default")]);
+        // two folders could be its own, so neither is taken
+        assert_eq!(found(&["foobar-notes", "net.foobar.app"]), ["one entry"]);
+        // another program's folder, and one sharing only a common word
+        assert_eq!(found(&["Code", "some-browser"]), ["one entry"]);
+        // words shorter than four letters do not count
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".config/foo", &[("Default", "A")], None);
+        assert_eq!(opens(&de, dir.path()), ["one entry"]);
+    }
+
+    #[test]
+    fn a_folder_the_table_names_is_not_taken_by_name() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".config/net.imput.helium", &[("Default", "A")], None);
+        let de = chromium_entry("imput.desktop", "/opt/imput %U");
+        assert_eq!(opens(&de, dir.path()), ["one entry"]);
+    }
+
+    #[test]
+    fn the_exec_lines_user_data_dir_is_the_only_folder_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        state(home, ".config/chromium", &[("Default", "A")], None);
+        state(home, "work data", &[("Profile 2", "W")], None);
+        let full = home.join("work data").display().to_string();
+        for line in [
+            format!("/usr/bin/chromium \"--user-data-dir={full}\" %U"),
+            format!("env \"CHROME_USER_DATA_DIR={full}\" /usr/bin/chromium %U"),
+            format!("/usr/bin/flatpak run --command=chromium org.chromium.Chromium \"--user-data-dir={full}\" @@u %U @@"),
+        ] {
+            for id in ["chromium-work.desktop", "foo.desktop"] {
+                let de = chromium_entry(id, &line);
+                assert_eq!(opens(&de, home), [dir_args("'Profile 2'")], "{id} {line}");
+            }
+        }
+        // the browser is given these as written, so Silo cannot tell which
+        // folder it uses
+        for flag in [
+            "--user-data-dir=/nowhere",
+            "--user-data-dir=relative",
+            "\"--user-data-dir=~/work data\"",
+            "\"--user-data-dir=$HOME/work data\"",
+        ] {
+            let de = chromium_entry("chromium-work.desktop", &format!("/usr/bin/chromium {flag} %U"));
+            assert_eq!(opens(&de, home), ["one entry"], "{flag}");
+        }
+        // Chromium reads a value only after =, so this uses its own folder
+        let spaced = format!("/usr/bin/chromium --user-data-dir \"{full}\" %U");
+        let de = chromium_entry("chromium-work.desktop", &spaced);
+        assert_eq!(opens(&de, home), [dir_args("Default")]);
+    }
+
+    #[test]
+    fn a_folder_with_the_browsers_whole_name_wins_over_one_sharing_a_word() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".config/Foobar-Browser", &[("Default", "A")], None);
+        state(dir.path(), ".config/foobar-notes", &[("Profile 1", "N")], None);
+        let de = chromium_entry("foobar-browser.desktop", "/opt/fb %U");
+        assert_eq!(opens(&de, dir.path()), [dir_args("Default")]);
+    }
+
+    #[test]
+    fn a_program_given_by_name_is_followed_to_what_it_links_to() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let target = dir.path().join("quuxly-browser");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, bin.join("abc")).unwrap();
+        state(dir.path(), ".config/quuxly", &[("Default", "A")], None);
+
+        let found = folder_named_after("x.desktop", "abc %U", &dir.path().join(".config"), &[bin]);
+
+        assert_eq!(found, Some(dir.path().join(".config/quuxly")));
+    }
+
+    #[test]
+    fn the_profile_a_plain_start_opens_is_the_default() {
+        let default_of = |profiles: &[(&str, &str)], last_used: Option<&str>| {
+            let dir = tempfile::TempDir::new().unwrap();
+            state(dir.path(), ".config/chromium", profiles, last_used);
+            expanded(&chromium_entry("chromium.desktop", "chromium %U"), dir.path())
+                .into_iter()
+                .filter(|e| e.default_profile)
+                .map(|e| e.display_name)
+                .collect::<Vec<_>>()
+        };
+        let numbered = [("Profile 1", "One"), ("Profile 2", "Two")];
+        let mixed = [("Default", "Me"), ("Profile 1", "One")];
+        assert_eq!(default_of(&numbered, Some("Profile 2")), ["Chromium - Two"]);
+        assert_eq!(default_of(&mixed, Some("Profile 1")), ["Chromium - One"]);
+        assert_eq!(default_of(&mixed, None), ["Chromium - Me"]);
+        assert_eq!(default_of(&mixed, Some("")), ["Chromium - Me"]);
+        assert_eq!(default_of(&mixed, Some("System Profile")), ["Chromium - Me"]);
+    }
+
+    #[test]
+    fn settings_for_a_browser_newly_listed_by_profile_follow_it() {
+        use crate::config::{BrowserOverride, Config, Rule};
+        let dir = tempfile::TempDir::new().unwrap();
+        state(
+            dir.path(),
+            ".config/net.imput.helium",
+            &[("Default", "Me"), ("Profile 1", "Work")],
+            Some("Profile 1"),
+        );
+        let saved = BrowserRef { desktop_file: "helium.desktop".into(), args: None };
+        let mut config = Config {
+            rules: vec![Rule { pattern: "example.org".into(), browser: Some(saved.clone()) }],
+            fallback_browser: Some(saved.clone()),
+            browser_order: vec![saved.clone()],
+            browser_overrides: vec![BrowserOverride {
+                desktop_file: "helium.desktop".into(),
+                profile_args: None,
+                display_name: None,
+                hidden: true,
+            }],
+            ..Config::default()
+        };
+        let entries = expanded(&chromium_entry("helium.desktop", "/opt/helium %U"), dir.path());
+
+        crate::migrate::migrate(&mut config, &entries);
+
+        let work = Some("--profile-directory='Profile 1'".to_string());
+        assert_eq!(config.rules[0].browser.as_ref().unwrap().args, work);
+        assert_eq!(config.fallback_browser.unwrap().args, work);
+        assert_eq!(config.browser_order.len(), 2);
+        assert_eq!(config.browser_overrides.len(), 2);
+        assert!(config.browser_overrides.iter().all(|o| o.hidden));
     }
 }
