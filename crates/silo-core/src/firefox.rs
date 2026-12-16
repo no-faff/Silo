@@ -39,7 +39,7 @@ fn quote(s: &str) -> std::borrow::Cow<'_, str> {
 pub enum Install {
     Native,
     Flatpak(String),
-    Snap(&'static str),
+    Snap(String),
 }
 
 /// The folders to look in.
@@ -50,7 +50,7 @@ pub struct Places<'a> {
     pub legacy_home: bool,
 }
 
-pub fn install_of(desktop_id: &str, exec: &str) -> Install {
+pub fn install_of(exec: &str) -> Install {
     let tokens = shlex::split(exec).unwrap_or_default();
 
     // the launcher Flatpak puts on the PATH is named after the app
@@ -77,11 +77,17 @@ pub fn install_of(desktop_id: &str, exec: &str) -> Install {
         }
     }
 
-    // /snap/bin, or /var/lib/snapd/snap/bin on Fedora, Arch and others
-    if tokens.iter().any(|t| t.contains("/snap/bin/"))
-        && let Some(name) = crate::browser::snap_name(desktop_id)
+    // /snap/bin, or /var/lib/snapd/snap/bin on Fedora, Arch and others. The
+    // command there is the snap's name, or name.app, and may be one word of a
+    // shell command that is itself one token
+    if let Some(name) = tokens
+        .iter()
+        .find_map(|t| t.split_once("/snap/bin/"))
+        .and_then(|(_, after)| {
+            after.split(|c: char| c == '.' || c == '"' || c == '\'' || c.is_whitespace()).next()
+        })
     {
-        return Install::Snap(name);
+        return Install::Snap(name.to_string());
     }
 
     Install::Native
@@ -307,7 +313,7 @@ fn read_group(database: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>, ru
 
 /// Every profile of one browser. Empty if none can be found.
 pub fn detect(desktop_id: &str, exec: &str, places: &Places) -> Vec<Profile> {
-    let install = install_of(desktop_id, exec);
+    let install = install_of(exec);
     let Some(root) = profile_root(desktop_id, &install, places) else {
         return Vec::new();
     };
@@ -726,36 +732,44 @@ Locked=1
 
     #[test]
     fn install_kind_comes_from_the_exec_line() {
-        assert_eq!(install_of(ID, NATIVE), Install::Native);
-        assert_eq!(install_of(ID, "firefox %u"), Install::Native);
+        assert_eq!(install_of(NATIVE), Install::Native);
+        assert_eq!(install_of("firefox %u"), Install::Native);
         assert_eq!(
             install_of(
-                "one.ablaze.floorp.desktop",
                 "/usr/bin/flatpak run --branch=stable --command=floorp --file-forwarding one.ablaze.floorp @@u %u @@"
             ),
             Install::Flatpak("one.ablaze.floorp".into())
         );
         assert_eq!(
             install_of(
-                "firefox_firefox.desktop",
                 "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/firefox_firefox.desktop /snap/bin/firefox %u"
             ),
-            Install::Snap("firefox")
+            Install::Snap("firefox".into())
         );
+    }
+
+    #[test]
+    fn a_snaps_name_is_read_from_inside_a_shell_command() {
+        for exec in [
+            "sh -c \"/snap/bin/firefox %u\"",
+            "sh -c \"exec '/snap/bin/firefox' \\\"$@\\\"\"",
+        ] {
+            assert_eq!(install_of(exec), Install::Snap("firefox".into()), "{exec}");
+        }
     }
 
     #[test]
     fn snap_and_flatpak_are_recognised_by_their_other_commands() {
         // where Fedora, Arch and others put snaps
         assert_eq!(
-            install_of("firefox_firefox.desktop", "/var/lib/snapd/snap/bin/firefox %u"),
-            Install::Snap("firefox")
+            install_of("/var/lib/snapd/snap/bin/firefox %u"),
+            Install::Snap("firefox".into())
         );
         for exec in [
             "/var/lib/flatpak/exports/bin/org.mozilla.firefox %u",
             "/home/t/.local/share/flatpak/exports/bin/org.mozilla.firefox %u",
         ] {
-            assert_eq!(install_of(ID, exec), Install::Flatpak("org.mozilla.firefox".into()));
+            assert_eq!(install_of(exec), Install::Flatpak("org.mozilla.firefox".into()));
         }
     }
 

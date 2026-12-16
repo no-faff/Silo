@@ -207,6 +207,7 @@ const CHROMIUM: &[(&str, &[&str])] = &[
     ("com.microsoft.edge", &["microsoft-edge-beta", "microsoft-edge"]),
     ("opera-beta", &["opera-beta"]),
     ("opera-developer", &["opera-developer"]),
+    ("opera-gx", &["opera-gx"]),
     ("opera", &["opera"]),
     ("helium", &["net.imput.helium"]),
     ("thorium", &["thorium"]),
@@ -237,22 +238,44 @@ fn named_data_dir(exec: &str) -> Option<Option<std::path::PathBuf>> {
 
 /// Words that many browsers and folders share, so they tell nothing apart.
 const COMMON_WORDS: [&str; 8] =
-    ["browser", "chrome", "chromium", "google", "stable", "beta", "desktop", "appimage"];
+    ["browser", "chrome", "chromium", "google", "stable", "desktop", "appimage", "flatpak"];
 
-fn words_of(name: &str) -> impl Iterator<Item = String> {
-    name.split(['.', '-', '_', ' '])
-        .map(str::to_lowercase)
-        .filter(|w| w.len() >= 4 && !COMMON_WORDS.contains(&w.as_str()) && w != "flatpak")
+/// Words that name a release channel. A build keeps its profiles apart from
+/// its browser's other channels.
+const CHANNELS: [&str; 11] = [
+    "beta", "dev", "developer", "unstable", "canary", "nightly", "snapshot", "alpha", "preview",
+    "insider", "insiders",
+];
+
+fn parts_of(name: &str) -> impl Iterator<Item = String> {
+    name.split(['.', '-', '_', ' ']).map(str::to_lowercase)
 }
 
-/// The one folder under `base` that holds Chromium profiles and is named after
+fn words_of(name: &str) -> impl Iterator<Item = String> {
+    parts_of(name).filter(|w| {
+        w.len() >= 4 && !COMMON_WORDS.contains(&w.as_str()) && !CHANNELS.contains(&w.as_str())
+    })
+}
+
+/// The channel words in a name. An app ID's first part is a domain ending,
+/// so the `dev` of `dev.acme.Surfer` names no channel.
+fn channel_of(name: &str) -> std::collections::BTreeSet<String> {
+    let name = match name.split_once('.') {
+        Some((first, rest)) if rest.contains('.') && first.chars().all(char::is_alphabetic) => rest,
+        _ => name,
+    };
+    parts_of(name).filter(|w| CHANNELS.contains(&w.as_str())).collect()
+}
+
+/// The one folder under `bases` that holds Chromium profiles and is named after
 /// the browser. A folder with the whole name of the desktop ID or the program
-/// comes first, then one sharing a word with either. None if no folder does or
-/// more than one, as a wrong one would open the browser in another's profile.
+/// comes first, then one of the same release channel sharing a word with
+/// either. None if no folder does or more than one, as a wrong one would open
+/// the browser in another's profile.
 fn folder_named_after(
     desktop_id: &str,
     exec: &str,
-    base: &std::path::Path,
+    bases: &[std::path::PathBuf],
     path: &[std::path::PathBuf],
 ) -> Option<std::path::PathBuf> {
     let words = shlex::split(exec).unwrap_or_default();
@@ -273,9 +296,13 @@ fn folder_named_after(
     .map(|name| name.to_lowercase())
     .collect();
     let own: std::collections::HashSet<String> = names.iter().flat_map(|n| words_of(n)).collect();
+    let channel: std::collections::BTreeSet<String> =
+        names.iter().flat_map(|n| channel_of(n)).collect();
 
-    let folders: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(base)
-        .ok()?
+    let folders: Vec<(String, std::path::PathBuf)> = bases
+        .iter()
+        .filter_map(|base| std::fs::read_dir(base).ok())
+        .flatten()
         .flatten()
         .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
         .filter(|(name, _)| !CHROMIUM.iter().any(|(_, dirs)| dirs.contains(&name.as_str())))
@@ -289,7 +316,9 @@ fn folder_named_after(
     };
     // a whole name that matches settles it, even where two folders have one
     only(&|name| names.contains(&name.to_lowercase()))
-        .or_else(|| only(&|name| words_of(name).any(|w| own.contains(&w))))
+        .or_else(|| {
+            only(&|name| channel_of(name) == channel && words_of(name).any(|w| own.contains(&w)))
+        })
         .flatten()
 }
 
@@ -320,23 +349,11 @@ pub fn discover() -> Vec<BrowserEntry> {
     entries
 }
 
-/// Returns the snap package name for known snap browsers, if any.
-pub(crate) fn snap_name(desktop_id: &str) -> Option<&'static str> {
-    let id = desktop_id.to_lowercase();
-    if id.contains("firefox") {
-        Some("firefox")
-    } else if id.contains("chromium") {
-        Some("chromium")
-    } else {
-        None
-    }
-}
-
 /// Builds a list of candidate paths for a Chromium `Local State` file. A
 /// folder the Exec line names is the only one. Otherwise they are in the place
 /// the browser's install keeps its files: the standard config folder, the
-/// Flatpak app's own, or the Snap's own. Another install's folder is never
-/// listed, as it holds that install's profiles. A browser that is not known by
+/// Flatpak app's own, or one of the two inside the Snap's home. Another
+/// install's folder is never listed, as it holds that install's profiles. A browser that is not known by
 /// its ID has the folder named after it, if one is.
 fn chromium_local_state_paths(
     desktop_id: &str,
@@ -347,16 +364,23 @@ fn chromium_local_state_paths(
     if let Some(named) = named_data_dir(exec) {
         return named.into_iter().map(|dir| dir.join("Local State")).collect();
     }
-    let base = match firefox::install_of(desktop_id, exec) {
+    let bases = match firefox::install_of(exec) {
         // ~/.var/app/{flatpak_id}/config
-        firefox::Install::Flatpak(app) => home.join(".var/app").join(app).join("config"),
-        // ~/snap/{snap_name}/common
-        firefox::Install::Snap(snap) => home.join("snap").join(snap).join("common"),
-        firefox::Install::Native => config_home.to_path_buf(),
+        firefox::Install::Flatpak(app) => vec![home.join(".var/app").join(app).join("config")],
+        // a snap whose launcher names a config folder uses `common`, and any
+        // other the usual one under its own HOME, ~/snap/{name}/current
+        firefox::Install::Snap(snap) => {
+            let snap = home.join("snap").join(snap);
+            vec![snap.join("common"), snap.join("current/.config")]
+        }
+        firefox::Install::Native => vec![config_home.to_path_buf()],
     };
-    let folders = match chromium_config_dirs(desktop_id) {
-        Some(known) => known.iter().map(|folder| base.join(folder)).collect(),
-        None => Vec::from_iter(folder_named_after(desktop_id, exec, &base, &crate::launcher::path_folders())),
+    let folders: Vec<std::path::PathBuf> = match chromium_config_dirs(desktop_id) {
+        Some(known) => known
+            .iter()
+            .flat_map(|folder| bases.iter().map(move |base| base.join(folder)))
+            .collect(),
+        None => Vec::from_iter(folder_named_after(desktop_id, exec, &bases, &crate::launcher::path_folders())),
     };
     folders.into_iter().map(|folder| folder.join("Local State")).collect()
 }
@@ -763,13 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn snap_name_known_browsers() {
-        assert_eq!(snap_name("firefox.desktop"), Some("firefox"));
-        assert_eq!(snap_name("chromium-browser.desktop"), Some("chromium"));
-        assert_eq!(snap_name("google-chrome.desktop"), None);
-    }
-
-    #[test]
     fn chromium_local_state_paths_native_and_flatpak_are_separate() {
         let home = PathBuf::from("/home/test");
         let config_home = home.join(".config");
@@ -811,7 +828,10 @@ mod tests {
         );
         assert_eq!(
             paths,
-            [PathBuf::from("/home/test/snap/chromium/common/chromium/Local State")]
+            [
+                PathBuf::from("/home/test/snap/chromium/common/chromium/Local State"),
+                PathBuf::from("/home/test/snap/chromium/current/.config/chromium/Local State"),
+            ]
         );
     }
 
@@ -1160,7 +1180,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, bin.join("abc")).unwrap();
         state(dir.path(), ".config/quuxly", &[("Default", "A")], None);
 
-        let found = folder_named_after("x.desktop", "abc %U", &dir.path().join(".config"), &[bin]);
+        let found = folder_named_after("x.desktop", "abc %U", &[dir.path().join(".config")], &[bin]);
 
         assert_eq!(found, Some(dir.path().join(".config/quuxly")));
     }
@@ -1218,5 +1238,111 @@ mod tests {
         assert_eq!(config.browser_order.len(), 2);
         assert_eq!(config.browser_overrides.len(), 2);
         assert!(config.browser_overrides.iter().all(|o| o.hidden));
+    }
+
+    #[test]
+    fn another_channels_folder_is_not_taken_for_a_builds_own() {
+        for (id, exec, folder) in [
+            ("wavebox-beta.desktop", "wavebox-beta %U", ".config/wavebox"),
+            ("wavebox.desktop", "wavebox %U", ".config/wavebox-beta"),
+            ("foo-nightly.desktop", "foo-nightly %U", ".config/bar-nightly"),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            state(dir.path(), folder, &[("Default", "A")], None);
+
+            let found = folder_named_after(id, exec, &[dir.path().join(".config")], &[]);
+
+            assert_eq!(found, None, "{id} beside {folder}");
+        }
+    }
+
+    #[test]
+    fn each_build_of_an_unlisted_browser_finds_its_own_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".config/wavebox", &[("Default", "A")], None);
+        state(dir.path(), ".config/wavebox-beta", &[("Default", "B")], None);
+        for name in ["wavebox", "wavebox-beta"] {
+            let found = folder_named_after(
+                &format!("{name}.desktop"),
+                &format!("{name} %U"),
+                &[dir.path().join(".config")],
+                &[],
+            );
+            assert_eq!(found, Some(dir.path().join(".config").join(name)));
+        }
+    }
+
+    const BRAVE_NATIVE: &str = ".config/BraveSoftware/Brave-Browser";
+
+    #[test]
+    fn a_snap_lists_only_the_profiles_inside_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), BRAVE_NATIVE, &[("Default", "A"), ("Profile 1", "B")], None);
+        state(dir.path(), "snap/brave/current/.config/BraveSoftware/Brave-Browser", &[("Profile 2", "C")], None);
+        let de = chromium_entry("brave_brave.desktop", "/snap/bin/brave %U");
+
+        assert_eq!(opens(&de, dir.path()), [dir_args("'Profile 2'")]);
+    }
+
+    #[test]
+    fn a_snap_never_lists_the_native_installs_profiles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), BRAVE_NATIVE, &[("Default", "A"), ("Profile 1", "B")], None);
+        let de = chromium_entry("brave_brave.desktop", "/snap/bin/brave %U");
+
+        assert_eq!(opens(&de, dir.path()), ["one entry"]);
+    }
+
+    #[test]
+    fn a_snap_of_any_name_uses_its_own_home() {
+        for (id, exec, folder) in [
+            (
+                "vivaldi_vivaldi-stable.desktop",
+                "/snap/bin/vivaldi.vivaldi-stable --class=Vivaldi-snap %U",
+                "snap/vivaldi/current/.config/vivaldi",
+            ),
+            (
+                "opera-developer_opera-developer.desktop",
+                "/snap/bin/opera-developer %U",
+                "snap/opera-developer/current/.config/opera-developer",
+            ),
+            (
+                "opera-gx_opera-gx.desktop",
+                "/var/lib/snapd/snap/bin/opera-gx %U",
+                "snap/opera-gx/current/.config/opera-gx",
+            ),
+            (
+                "chromium_chromium.desktop",
+                "/snap/bin/chromium %U",
+                "snap/chromium/common/chromium",
+            ),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            state(dir.path(), folder, &[("Default", "A")], None);
+
+            assert_eq!(opens(&chromium_entry(id, exec), dir.path()), [dir_args("Default")], "{id}");
+        }
+    }
+
+    #[test]
+    fn the_start_of_an_app_id_is_not_a_release_channel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".var/app/dev.acme.Surfer/config/surfer", &[("Default", "A")], None);
+        let de = chromium_entry(
+            "dev.acme.Surfer.desktop",
+            "/usr/bin/flatpak run --command=surfer dev.acme.Surfer @@u %U @@",
+        );
+
+        assert_eq!(opens(&de, dir.path()), [dir_args("Default")]);
+    }
+
+    #[test]
+    fn a_snaps_two_folders_are_matched_as_one_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), "snap/quux/common/quux-helper", &[("Default", "A")], None);
+        state(dir.path(), "snap/quux/current/.config/quux", &[("Profile 1", "B")], None);
+        let de = chromium_entry("quux_quux.desktop", "/snap/bin/quux %U");
+
+        assert_eq!(opens(&de, dir.path()), [dir_args("'Profile 1'")]);
     }
 }
