@@ -749,13 +749,18 @@ pub fn show_rules_page(app: &adw::Application) -> adw::PreferencesWindow {
 /// Opens Settings on the Rules page with the edit dialog for the rule saved
 /// with this `pattern` and `browser`. If no rule is saved exactly so any more,
 /// only the page opens.
-pub fn edit_rule(app: &adw::Application, pattern: &str, browser: &BrowserRef) {
+pub fn edit_rule(
+    app: &adw::Application,
+    pattern: &str,
+    browser: &BrowserRef,
+) -> adw::PreferencesWindow {
     let window = show_rules_page(app);
     let rule = (pattern.to_string(), browser.desktop_file.clone(), browser.args.clone());
     // the window has the action from the moment it is built
     if let Err(e) = window.activate_action(EDIT_RULE, Some(&rule.to_variant())) {
         eprintln!("silo: {e}");
     }
+    window
 }
 
 const EDIT_RULE: &str = "rules.edit";

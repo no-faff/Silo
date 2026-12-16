@@ -160,13 +160,17 @@ pub fn show(
         .build();
 
     let app_for_settings = app.clone();
-    settings_btn.connect_clicked(move |_| {
-        if crate::settings::present_open(&app_for_settings).is_some() {
-            return;
+    let close_on_focus_loss = Rc::new(RefCell::new(CloseOnFocusLoss::default()));
+    let state = close_on_focus_loss.clone();
+    settings_btn.connect_clicked(move |button| {
+        let settings = crate::settings::present_open(&app_for_settings).unwrap_or_else(|| {
+            let config = config::load();
+            let browsers = silo_core::browser::discover_with_config(&config);
+            crate::settings::show(&app_for_settings, &config, &browsers)
+        });
+        if let Some(picker) = button.root().and_downcast::<adw::ApplicationWindow>() {
+            stay_for_settings(&app_for_settings, &picker, &state, &settings);
         }
-        let config = config::load();
-        let browsers = silo_core::browser::discover_with_config(&config);
-        crate::settings::show(&app_for_settings, &config, &browsers);
     });
     header.pack_end(&settings_btn);
 
@@ -239,7 +243,7 @@ pub fn show(
     let content_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
-    let banner = gone.map(|missing| gone_banner(app, missing));
+    let banner = gone.map(|missing| gone_banner(app, missing, &close_on_focus_loss));
     if let Some(banner) = &banner {
         content_box.append(&banner.widget);
     }
@@ -382,15 +386,13 @@ pub fn show(
             .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
     {
         let window_for_focus = window.clone();
-        let had_focus = std::cell::Cell::new(false);
+        let state = close_on_focus_loss.clone();
         let closing = Rc::new(std::cell::Cell::new(false));
         toplevel.connect_notify_local(Some("state"), move |toplevel, _| {
             let focused = toplevel
                 .state()
                 .contains(gtk::gdk::ToplevelState::FOCUSED);
-            if focused {
-                had_focus.set(true);
-            } else if had_focus.get() && !closing.replace(true) {
+            if state.borrow_mut().focus(focused) && !closing.replace(true) {
                 // GTK emits this change from inside its handling of the
                 // compositor's configure event and keeps using the window's
                 // surface once the handler returns. Closing the window here
@@ -400,9 +402,11 @@ pub fn show(
                 let window = window_for_focus.clone();
                 let toplevel = toplevel.clone();
                 let closing = closing.clone();
+                let state = state.clone();
                 gtk::glib::idle_add_local_once(move || {
                     closing.set(false);
-                    if !toplevel.state().contains(gtk::gdk::ToplevelState::FOCUSED) {
+                    let focused = toplevel.state().contains(gtk::gdk::ToplevelState::FOCUSED);
+                    if state.borrow_mut().focus(focused) {
                         window.close();
                     }
                 });
@@ -415,7 +419,11 @@ pub fn show(
 
 /// The line that says a saved browser for this link was not found, with a
 /// button to the setting that names it.
-fn gone_banner(app: &adw::Application, missing: Missing) -> Banner {
+fn gone_banner(
+    app: &adw::Application,
+    missing: Missing,
+    close_on_focus_loss: &Rc<RefCell<CloseOnFocusLoss>>,
+) -> Banner {
     // plain text: a pattern may hold an "&"
     let widget = adw::Banner::builder().use_markup(false).revealed(true).build();
     let gone = Rc::new(RefCell::new(missing.gone.clone()));
@@ -423,15 +431,17 @@ fn gone_banner(app: &adw::Application, missing: Missing) -> Banner {
 
     let app = app.clone();
     let about = gone.clone();
-    widget.connect_button_clicked(move |_| {
+    let state = close_on_focus_loss.clone();
+    widget.connect_button_clicked(move |banner| {
         let gone = about.borrow().clone();
-        match gone {
+        let settings = match gone {
             Gone::Rule { pattern, browser, .. } => {
                 crate::settings::edit_rule(&app, &pattern, &browser)
             }
-            Gone::Fallback { .. } => {
-                crate::settings::show_rules_page(&app);
-            }
+            Gone::Fallback { .. } => crate::settings::show_rules_page(&app),
+        };
+        if let Some(picker) = banner.root().and_downcast::<adw::ApplicationWindow>() {
+            stay_for_settings(&app, &picker, &state, &settings);
         }
     });
     Banner {
@@ -696,6 +706,8 @@ fn refresh(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
     // the link is matched again, as the setting may have been changed and
     // still find no browser, or another may now be the one at fault
     let mut banner_changed = false;
+    // the browser the link goes to, once the fault the line named is mended
+    let mut mended = None;
     if let Some(banner) = &list.banner {
         let was = list.gone();
         match silo_core::rule::destination(&config, &detected, &banner.domain, &banner.path) {
@@ -704,7 +716,14 @@ fn refresh(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
                 banner.widget.set_revealed(true);
                 *banner.gone.borrow_mut() = gone;
             }
-            _ => banner.widget.set_revealed(false),
+            route => {
+                banner.widget.set_revealed(false);
+                if let Route::Open(entry) = route
+                    && was.is_some()
+                {
+                    mended = Some(entry);
+                }
+            }
         }
         banner_changed = was != list.gone();
     }
@@ -728,19 +747,90 @@ fn refresh(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
     let adjustment = list.scrolled.vadjustment();
     let scroll = adjustment.value();
 
-    let highlight = highlight_after(&list.entries.borrow(), selected, &fresh);
+    let mended = mended.and_then(|entry| row_of(&fresh, &entry));
+    let highlight = mended.or_else(|| highlight_after(&list.entries.borrow(), selected, &fresh));
     *list.entries.borrow_mut() = fresh;
     list.list_box.remove_all();
     fill_rows(list, window);
 
     if let Some(row) = highlight.and_then(|i| list.list_box.row_at_index(i as i32)) {
         list.list_box.select_row(Some(&row));
-        if focus_in_list {
+        if focus_in_list || mended.is_some() {
             row.grab_focus();
         }
     }
     // the new rows have no size until they are laid out
     gtk::glib::idle_add_local_once(move || adjustment.set_value(scroll));
+}
+
+/// Whether the picker closes when another window takes focus. It stays while a
+/// Settings window it opened is up.
+#[derive(Default)]
+struct CloseOnFocusLoss {
+    had_focus: bool,
+    settings_up: bool,
+}
+
+impl CloseOnFocusLoss {
+    /// Takes whether the picker has focus now. True when it is to close.
+    fn focus(&mut self, focused: bool) -> bool {
+        self.had_focus |= focused;
+        !focused && self.had_focus && !self.settings_up
+    }
+
+    fn settings_opened(&mut self) {
+        self.settings_up = true;
+    }
+
+    /// Takes whether another Settings window is up. True when the picker is to
+    /// come forward.
+    fn settings_gone(&mut self, any_left: bool) -> bool {
+        if any_left || !self.settings_up {
+            return false;
+        }
+        // it may come forward without focus, and is not to close at once
+        *self = CloseOnFocusLoss::default();
+        true
+    }
+}
+
+/// The row of `entry` in the picker's list.
+fn row_of(entries: &[BrowserEntry], entry: &BrowserEntry) -> Option<usize> {
+    entries
+        .iter()
+        .position(|b| b.answers_to(&entry.desktop_file, entry.profile_args.as_deref()))
+}
+
+/// Holds `picker` open while `settings`, which it opened, is up, and brings it
+/// forward once no Settings window is left.
+fn stay_for_settings(
+    app: &adw::Application,
+    picker: &adw::ApplicationWindow,
+    state: &Rc<RefCell<CloseOnFocusLoss>>,
+    settings: &adw::PreferencesWindow,
+) {
+    state.borrow_mut().settings_opened();
+    let (app, picker, state) = (app.clone(), picker.downgrade(), state.clone());
+    // a destroyed window does not emit destroy while anything still holds it,
+    // but it is always unrealized
+    settings.connect_unrealize(move |_| {
+        let (app, picker, state) = (app.clone(), picker.clone(), state.clone());
+        gtk::glib::idle_add_local_once(move || {
+            let Some(picker) = picker.upgrade() else {
+                return;
+            };
+            // Settings is sometimes replaced by a new window
+            let left = app
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<adw::PreferencesWindow>().ok());
+            if state.borrow_mut().settings_gone(left.is_some()) {
+                picker.present();
+            } else if let Some(left) = left {
+                stay_for_settings(&app, &picker, &state, &left);
+            }
+        });
+    });
 }
 
 /// The row to highlight when the list shown changes from `old` to `new` and
@@ -806,6 +896,46 @@ fn save_rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picker_stays_while_a_settings_window_it_opened_is_up() {
+        let mut close = CloseOnFocusLoss::default();
+        assert!(!close.focus(true));
+        close.settings_opened();
+        assert!(!close.focus(false), "closed as Settings took focus");
+        assert!(!close.settings_gone(true), "came forward with one still up");
+        assert!(!close.focus(false), "closed with one still up");
+        assert!(close.settings_gone(false), "did not come forward");
+        assert!(!close.focus(false), "closed before it had focus again");
+        assert!(!close.focus(true));
+        assert!(close.focus(false), "stays open for good");
+        assert!(!close.settings_gone(false), "came forward twice");
+    }
+
+    #[test]
+    fn with_no_settings_opened_losing_focus_closes_the_picker() {
+        let mut close = CloseOnFocusLoss::default();
+        assert!(!close.focus(false), "closed before it ever had focus");
+        assert!(!close.focus(true));
+        assert!(close.focus(false));
+    }
+
+    #[test]
+    fn the_row_of_the_browser_a_link_now_goes_to_is_found() {
+        let entry = |file: &str, args: Option<&str>| BrowserEntry {
+            desktop_file: file.into(),
+            display_name: file.into(),
+            icon: String::new(),
+            profile_args: args.map(String::from),
+            exec: String::new(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        };
+        let rows = [entry("a.desktop", None), entry("b.desktop", Some("--x")), entry("b.desktop", Some("--y"))];
+        assert_eq!(row_of(&rows, &entry("b.desktop", Some("--y"))), Some(2));
+        assert_eq!(row_of(&rows, &entry("c.desktop", None)), None);
+    }
 
     fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |name| {
