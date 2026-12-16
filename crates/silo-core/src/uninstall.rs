@@ -2,7 +2,6 @@ use crate::config::Config;
 use crate::browser::{self, BrowserEntry};
 use crate::{desktop, launcher, register};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const SILO: &str = "com.nofaff.Silo.desktop";
 
@@ -26,6 +25,9 @@ pub enum Choice {
     Replace { id: String, name: String, gone: String },
     /// No earlier default was recorded.
     Chosen { id: String, name: String },
+    /// The only other browsers were added by hand in Silo, and none of those
+    /// can be made the default.
+    OnlyCustom,
     /// No other browser is installed.
     NoBrowser,
 }
@@ -37,6 +39,7 @@ pub enum DefaultBrowser {
     Restored { name: String },
     Replaced { gone: String, name: String },
     Chosen { name: String },
+    OnlyCustom,
     NoBrowser,
     Failed { name: String, reason: String },
 }
@@ -58,6 +61,7 @@ pub struct Report {
 /// `restorable` names the recorded browser if it can be made the default again,
 /// `installed` names a browser that can replace it, `any_name` any desktop
 /// file, and `others` is the browsers to choose among, the best first.
+/// `custom_here` says whether a browser added by hand can still be started.
 pub fn choose(
     current: Option<&str>,
     recorded: Option<&str>,
@@ -65,6 +69,7 @@ pub fn choose(
     installed: impl Fn(&str) -> Option<String>,
     any_name: impl Fn(&str) -> Option<String>,
     others: &[String],
+    custom_here: bool,
 ) -> Choice {
     if current.is_some_and(|current| current != SILO) {
         return Choice::NotSilo;
@@ -77,7 +82,7 @@ pub fn choose(
         return Choice::Restore { id: id.to_string(), name };
     }
     let Some((id, name)) = others.iter().find_map(|id| Some((id.clone(), usable(id)?))) else {
-        return Choice::NoBrowser;
+        return if custom_here { Choice::OnlyCustom } else { Choice::NoBrowser };
     };
     match recorded {
         Some(gone) => Choice::Replace {
@@ -116,7 +121,16 @@ pub fn choice(config: &Config, current: Option<&str>, found: Vec<BrowserEntry>) 
     others.extend(config.browser_order.iter().map(|b| b.desktop_file.clone()));
     others.extend(browser::with_config(found.clone(), config).into_iter().map(|b| b.desktop_file));
     others.extend(found.into_iter().map(|b| b.desktop_file));
-    choose(current, config.previous_default_browser.as_deref(), restored, installed, any_name, &others)
+    let custom_here = config
+        .custom_browsers
+        .iter()
+        .any(|b| {
+            !b.command.trim().is_empty()
+                && launcher::check(&b.command, None).is_ok()
+                && !launcher::program_is_missing(&b.command, &path)
+        });
+    let recorded = config.previous_default_browser.as_deref();
+    choose(current, recorded, restored, installed, any_name, &others, custom_here)
 }
 
 /// The Uninstall page's description.
@@ -129,6 +143,9 @@ pub fn page_description(choice: &Choice) -> String {
             "{start}. {gone}, your default browser before Silo, is no longer installed, so {name} will become your default browser."
         ),
         Choice::Chosen { name, .. } => format!("{start} and makes {name} your default browser."),
+        Choice::OnlyCustom => format!(
+            "{start}. Silo can't make any of your other browsers the default, so choose one in your system's settings afterwards."
+        ),
         Choice::NoBrowser => format!(
             "{start}. No other browser is installed, so links will not open until you install one."
         ),
@@ -142,7 +159,7 @@ pub fn row_subtitle(choice: &Choice) -> String {
         Choice::Replace { name, .. } | Choice::Chosen { name, .. } => {
             format!("Remove Silo and make {name} your default browser")
         }
-        Choice::NotSilo | Choice::NoBrowser => "Remove Silo from your system".to_string(),
+        Choice::NotSilo | Choice::OnlyCustom | Choice::NoBrowser => "Remove Silo from your system".to_string(),
     }
 }
 
@@ -154,7 +171,7 @@ pub fn confirm_body(choice: &Choice) -> String {
         Choice::Restore { name, .. } => format!("{name} will be your default browser again."),
         Choice::Chosen { name, .. } => format!("{name} will become your default browser."),
         // the second sentence of the page
-        Choice::Replace { .. } | Choice::NoBrowser => page_description(choice)
+        Choice::Replace { .. } | Choice::OnlyCustom | Choice::NoBrowser => page_description(choice)
             .strip_prefix("This removes Silo from your system. ")
             .unwrap_or_default()
             .to_string(),
@@ -167,6 +184,7 @@ pub fn confirm_body(choice: &Choice) -> String {
 fn outcome(choice: Choice, set: Result<(), String>, now: Option<&str>) -> DefaultBrowser {
     let (id, name, done) = match choice {
         Choice::NotSilo => return DefaultBrowser::NotSilo,
+        Choice::OnlyCustom => return DefaultBrowser::OnlyCustom,
         Choice::NoBrowser => return DefaultBrowser::NoBrowser,
         Choice::Restore { id, name } => {
             (id, name.clone(), DefaultBrowser::Restored { name })
@@ -188,10 +206,9 @@ fn outcome(choice: Choice, set: Result<(), String>, now: Option<&str>) -> Defaul
 
 /// Makes `id` the default browser, or says why xdg-settings would not.
 fn set_default(id: &str) -> Result<(), String> {
-    let output = Command::new("timeout")
-        .args(["30", "xdg-settings", "set", "default-web-browser", id])
-        .output()
-        .map_err(|e| format!("could not run xdg-settings: {e}"))?;
+    let mut command = register::limited(30, "xdg-settings");
+    command.args(["set", "default-web-browser", id]);
+    let output = register::answer_of(command).ok_or("could not run xdg-settings")?;
     if output.status.success() {
         return Ok(());
     }
@@ -208,6 +225,7 @@ fn change_default(config: &Config) -> DefaultBrowser {
     let choice = choice(config, current.as_deref(), browser::discover());
     let id = match &choice {
         Choice::NotSilo => return DefaultBrowser::NotSilo,
+        Choice::OnlyCustom => return DefaultBrowser::OnlyCustom,
         Choice::NoBrowser => return DefaultBrowser::NoBrowser,
         Choice::Restore { id, .. } | Choice::Replace { id, .. } | Choice::Chosen { id, .. } => id.clone(),
     };
@@ -253,22 +271,33 @@ fn remove_config() {
 }
 
 /// Whether the program was installed by a package. `claimed` is what rpm and
-/// dpkg say, or None when neither is there to ask.
+/// dpkg say, or None when neither answers.
 fn by_package(program: &Path, claimed: Option<bool>) -> bool {
     claimed.unwrap_or_else(|| program.starts_with("/usr") && !program.starts_with("/usr/local"))
 }
 
-fn claimed_by_package(program: &Path) -> Option<bool> {
+const PACKAGE_TOOLS: [(&str, &str); 2] = [("rpm", "-qf"), ("dpkg", "-S")];
+
+fn claimed_by_package(program: &Path, tools: &[(&str, &str)], seconds: u32) -> Option<bool> {
     let mut asked = None;
-    for (tool, flag) in [("rpm", "-qf"), ("dpkg", "-S")] {
-        if let Ok(output) = Command::new(tool).arg(flag).arg(program).output() {
-            if output.status.success() {
-                return Some(true);
-            }
-            asked = Some(false);
+    let mut ran_out_of_time = false;
+    for (tool, flag) in tools {
+        let mut command = register::limited(seconds, tool);
+        command.arg(flag).arg(program);
+        let Some(output) = register::answer_of(command) else {
+            continue;
+        };
+        // 1 is the tool saying no package has it. Other codes, a time limit
+        // or a tool that is not there among them, are no answer
+        match output.status.code() {
+            Some(0) => return Some(true),
+            Some(1) => asked = Some(false),
+            // the codes `timeout` gives when it stops or kills the tool
+            Some(124 | 137) | None => ran_out_of_time = true,
+            _ => {}
         }
     }
-    asked
+    if ran_out_of_time { None } else { asked }
 }
 
 fn remove_program() -> Result<(), ProgramLeft> {
@@ -281,10 +310,21 @@ fn remove_program() -> Result<(), ProgramLeft> {
         Err(e) => {
             let reason = e.to_string();
             let reason = reason.split(" (os error").next().unwrap_or_default().to_string();
-            let by_package = by_package(&path, claimed_by_package(&path));
+            let by_package = by_package(&path, claimed_by_package(&path, &PACKAGE_TOOLS, 10));
             Err(ProgramLeft { path, by_package, reason })
         }
     }
+}
+
+/// Whether Silo's desktop entry stays once the rest has been removed.
+fn keeps_entry(default: &DefaultBrowser, kept_config: bool, removed: bool) -> bool {
+    // custom browsers are known only from the settings
+    let opens_links = match default {
+        DefaultBrowser::Failed { .. } => true,
+        DefaultBrowser::OnlyCustom => kept_config,
+        _ => false,
+    };
+    !removed && opens_links
 }
 
 /// Uninstalls Silo, going on past whatever fails, and says what happened.
@@ -300,8 +340,7 @@ pub fn uninstall(keep_config: bool) -> Report {
     let program = remove_program();
     // While Silo may still be the default and its program is still there, the
     // entry stays, so that links go on opening
-    let may_be_default = matches!(default, DefaultBrowser::Failed { .. });
-    if program.is_ok() || !may_be_default {
+    if !keeps_entry(&default, keep_config, program.is_ok()) {
         register::remove_registration();
     }
     Report { default, program }
@@ -332,6 +371,10 @@ impl Report {
             DefaultBrowser::Chosen { name } => {
                 lines.push(format!("{name} is now your default browser."));
             }
+            DefaultBrowser::OnlyCustom => lines.push(
+                "Silo could not make another browser your default. Choose one in your system's settings."
+                    .to_string(),
+            ),
             DefaultBrowser::NoBrowser => lines.push(
                 "No other browser is installed, so links will not open until you install one and make it your default browser."
                     .to_string(),
@@ -353,7 +396,8 @@ impl Report {
 
     /// Whether something is left for the person to do.
     pub fn failed(&self) -> bool {
-        self.program.is_err() || matches!(self.default, DefaultBrowser::Failed { .. })
+        self.program.is_err()
+            || matches!(self.default, DefaultBrowser::Failed { .. } | DefaultBrowser::OnlyCustom)
     }
 }
 
@@ -365,7 +409,7 @@ mod tests {
         let installed = |id: &str| here.iter().find(|(i, _)| *i == id).map(|(_, n)| n.to_string());
         let any = |id: &str| (id == "old.desktop").then(|| "Old".to_string());
         let others: Vec<String> = others.iter().map(|s| s.to_string()).collect();
-        choose(current, recorded, installed, installed, any, &others)
+        choose(current, recorded, installed, installed, any, &others, false)
     }
 
     const HERE: &[(&str, &str)] = &[("aaa.desktop", "AAA"), ("bbb.desktop", "BBB"), (SILO, "Silo")];
@@ -404,6 +448,89 @@ mod tests {
     fn with_no_other_browser_none_is_chosen() {
         assert_eq!(pick(Some(SILO), Some("old.desktop"), &[], &[]), Choice::NoBrowser);
         assert_eq!(pick(Some(SILO), None, HERE, &[SILO]), Choice::NoBrowser);
+    }
+
+    #[test]
+    fn a_custom_browser_is_not_counted_as_no_browser() {
+        let with = |command: &str| {
+            let mut config = Config::default();
+            config.custom_browsers.push(crate::config::CustomBrowser {
+                name: "Mine".into(),
+                command: command.into(),
+                args: None,
+            });
+            choice(&config, Some(SILO), Vec::new())
+        };
+        assert_eq!(with("/bin/sh"), Choice::OnlyCustom);
+        assert_eq!(with("/nowhere/browser"), Choice::NoBrowser, "its program has gone");
+        assert_eq!(with("\"/bin/sh"), Choice::NoBrowser, "an unclosed quote");
+        assert_eq!(with("  "), Choice::NoBrowser, "no command");
+    }
+
+    #[test]
+    fn with_only_custom_browsers_each_place_says_so() {
+        assert_eq!(
+            page_description(&Choice::OnlyCustom),
+            "This removes Silo from your system. Silo can't make any of your other browsers the default, so choose one in your system's settings afterwards."
+        );
+        assert_eq!(row_subtitle(&Choice::OnlyCustom), "Remove Silo from your system");
+        assert_eq!(
+            confirm_body(&Choice::OnlyCustom),
+            "This will remove Silo, its settings and rules, and the helper its browser extension uses. Silo can't make any of your other browsers the default, so choose one in your system's settings afterwards."
+        );
+        let done = report(outcome(Choice::OnlyCustom, Ok(()), Some(SILO)), None);
+        assert_eq!(
+            done.lines(),
+            ["Silo could not make another browser your default. Choose one in your system's settings."]
+        );
+        assert!(done.failed(), "a default is left to choose");
+    }
+
+    fn hanging_tool(folder: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = folder.join("hangs");
+        std::fs::write(&tool, "#!/bin/sh\nsleep 6\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tool.display().to_string()
+    }
+
+    #[test]
+    fn a_package_tool_that_does_not_answer_is_given_up_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let tool = hanging_tool(folder.path());
+        let started = std::time::Instant::now();
+        assert_eq!(claimed_by_package(Path::new("/bin/sh"), &[(&tool, "-qf")], 1), None);
+        assert!(started.elapsed().as_secs() < 4, "waited for the tool");
+    }
+
+    #[test]
+    fn a_tool_that_ran_out_of_time_is_not_outvoted() {
+        let folder = tempfile::tempdir().unwrap();
+        let hangs = hanging_tool(folder.path());
+        let no = folder.path().join("no");
+        std::fs::write(&no, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&no, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let tools = [(hangs.as_str(), "-qf"), (no.to_str().unwrap(), "-S")];
+        assert_eq!(claimed_by_package(Path::new("/bin/sh"), &tools, 1), None);
+    }
+
+    #[test]
+    fn only_a_package_tool_that_answers_counts() {
+        let ask = |tool: &str| claimed_by_package(Path::new("/bin/sh"), &[(tool, "-c")], 5);
+        assert_eq!(ask("/nowhere/rpm"), None, "not there to ask");
+        assert_eq!(claimed_by_package(Path::new("exit 0"), &[("sh", "-c")], 5), Some(true));
+        assert_eq!(claimed_by_package(Path::new("exit 1"), &[("sh", "-c")], 5), Some(false));
+        assert_eq!(claimed_by_package(Path::new("exit 2"), &[("sh", "-c")], 5), None);
+    }
+
+    #[test]
+    fn the_entry_stays_only_while_it_can_open_a_link() {
+        let failed = DefaultBrowser::Failed { name: "A".into(), reason: "no".into() };
+        assert!(keeps_entry(&failed, false, false));
+        assert!(keeps_entry(&DefaultBrowser::OnlyCustom, true, false));
+        assert!(!keeps_entry(&DefaultBrowser::OnlyCustom, false, false), "no settings, no browsers");
+        assert!(!keeps_entry(&DefaultBrowser::OnlyCustom, true, true), "no program");
+        assert!(!keeps_entry(&DefaultBrowser::NoBrowser, true, false));
     }
 
     #[test]

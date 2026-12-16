@@ -917,7 +917,7 @@ pub fn show_on_page(
         // The browser Silo replaces is saved before it is replaced, so that
         // a settings file that cannot be saved never leaves the system default
         // changed with no record of what it was.
-        when_done(std::time::Duration::from_secs(30), silo_core::register::previous_default_browser, timed_out, move |previous| {
+        when_done(Some(std::time::Duration::from_secs(30)), silo_core::register::previous_default_browser, timed_out, move |previous| {
             if let Some(previous) = previous {
                 let mut config = config::load();
                 config.previous_default_browser = Some(previous);
@@ -929,7 +929,7 @@ pub fn show_on_page(
                 }
             }
             let (setup_group, btn_ref) = (setup_group.clone(), btn_ref.clone());
-            when_done(std::time::Duration::from_secs(30), silo_core::register::set_default_browser, timed_out_again, move |result| {
+            when_done(Some(std::time::Duration::from_secs(30)), silo_core::register::set_default_browser, timed_out_again, move |result| {
                 match result {
                     Ok(()) => {
                         // Reopen settings - it'll show the "all set" state
@@ -1695,7 +1695,12 @@ pub fn show_on_page(
         .build();
     uninstall_row.add_prefix(&gtk::Image::from_icon_name("user-trash-symbolic"));
 
+    // True while the uninstall runs, when the window is not to be closed: its
+    // report is shown in it
+    let uninstalling = std::rc::Rc::new(std::cell::Cell::new(false));
+
     let window_for_uninstall = window.clone();
+    let working = uninstalling.clone();
     uninstall_row.connect_activated(move |_| {
         let dialog = adw::AlertDialog::builder()
             .heading("Uninstall Silo?")
@@ -1706,22 +1711,30 @@ pub fn show_on_page(
         dialog.set_default_response(Some("cancel"));
 
         let win = window_for_uninstall.clone();
+        let working = working.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "uninstall" {
                 // Setting the default can take many seconds, so it runs off
-                // this thread. The window takes no more clicks, and closing it
-                // does not stop the work
+                // this thread. Every system call it makes has a time limit
                 let hold = win.application().map(|app| app.hold());
-                win.set_sensitive(false);
+                let progress = progress_dialog("Uninstalling Silo\u{2026}");
+                progress.present(Some(&win));
+                working.set(true);
                 let win = win.clone();
-                let unresponsive = win.clone();
+                let stopped = (progress.clone(), working.clone());
+                let working = working.clone();
                 when_done(
-                    std::time::Duration::from_secs(120),
+                    None,
                     || silo_core::uninstall::uninstall(false),
-                    move || unresponsive.set_sensitive(true),
+                    move || {
+                        let (progress, working) = stopped;
+                        working.set(false);
+                        progress.force_close();
+                    },
                     move |report| {
                         let _hold = hold;
-                        win.set_sensitive(true);
+                        working.set(false);
+                        progress.force_close();
                         let lines = report.lines();
                         for line in &lines {
                             eprintln!("silo: {line}");
@@ -1800,6 +1813,10 @@ pub fn show_on_page(
     }
 
     window.connect_close_request(move |win| {
+        if uninstalling.get() {
+            return gtk::glib::Propagation::Stop;
+        }
+
         if is_default {
             return gtk::glib::Propagation::Proceed;
         }
@@ -1837,12 +1854,29 @@ pub fn show_on_page(
     window
 }
 
+/// A spinner and a line, which stay until `force_close`.
+fn progress_dialog(line: &str) -> adw::Dialog {
+    let spinner = gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).build();
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(48)
+        .margin_end(48)
+        .build();
+    content.append(&spinner);
+    content.append(&gtk::Label::new(Some(line)));
+    adw::Dialog::builder().child(&content).can_close(false).build()
+}
+
 /// Runs `work` on another thread and `done` on this one with its result, once
-/// it has finished. `timed_out` runs instead if it takes longer than `limit`.
+/// it has finished. `gave_up` runs instead if the thread ends with no result,
+/// or if it takes longer than `limit`.
 fn when_done<T: Send + 'static>(
-    limit: std::time::Duration,
+    limit: Option<std::time::Duration>,
     work: impl FnOnce() -> T + Send + 'static,
-    timed_out: impl FnOnce() + 'static,
+    gave_up: impl FnOnce() + 'static,
     done: impl FnOnce(T) + 'static,
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1850,7 +1884,7 @@ fn when_done<T: Send + 'static>(
         tx.send(work()).ok();
     });
     let started = std::time::Instant::now();
-    let mut callbacks = Some((timed_out, done));
+    let mut callbacks = Some((gave_up, done));
     gtk::glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
         match rx.try_recv() {
             Ok(result) => {
@@ -1859,14 +1893,17 @@ fn when_done<T: Send + 'static>(
                 }
                 gtk::glib::ControlFlow::Break
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() > limit => {
-                if let Some((timed_out, _)) = callbacks.take() {
-                    timed_out();
+            Err(std::sync::mpsc::TryRecvError::Empty)
+                if limit.is_none_or(|limit| started.elapsed() <= limit) =>
+            {
+                gtk::glib::ControlFlow::Continue
+            }
+            Err(_) => {
+                if let Some((gave_up, _)) = callbacks.take() {
+                    gave_up();
                 }
                 gtk::glib::ControlFlow::Break
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-            Err(_) => gtk::glib::ControlFlow::Break,
         }
     });
 }

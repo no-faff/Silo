@@ -1,7 +1,58 @@
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const DESKTOP_FILENAME: &str = "com.nofaff.Silo.desktop";
+
+/// `program`, stopped if it has not ended after `seconds`.
+pub(crate) fn limited(seconds: u32, program: &str) -> Command {
+    let mut command = Command::new("timeout");
+    // -k kills one that does not stop when asked
+    command.args(["-k", "2", &seconds.to_string(), program]);
+    command
+}
+
+/// What a `limited` command said and how it ended, or None when it could not
+/// be started.
+pub(crate) fn answer_of(mut command: Command) -> Option<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout = read_aside(child.stdout.take()?);
+    let stderr = read_aside(child.stderr.take()?);
+    let status = child.wait().ok()?;
+    // A process the command started can keep a pipe open after it has ended,
+    // so what has been said a second later is the answer
+    let last = Instant::now() + Duration::from_secs(1);
+    let said = |(bytes, ended): (Arc<Mutex<Vec<u8>>>, Receiver<()>)| {
+        let _ = ended.recv_timeout(last.saturating_duration_since(Instant::now()));
+        bytes.lock().map(|bytes| bytes.clone()).unwrap_or_default()
+    };
+    Some(Output { status, stdout: said(stdout), stderr: said(stderr) })
+}
+
+/// Reads `pipe` on a thread of its own. The receiver hears when it closes.
+fn read_aside(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, Receiver<()>) {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (ended, hears) = std::sync::mpsc::channel();
+    let kept = bytes.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 1024];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            if let Ok(mut kept) = kept.lock() {
+                kept.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let _ = ended.send(());
+    });
+    (bytes, hears)
+}
 
 /// Queries xdg-settings for the current default browser with a 3-second
 /// timeout. Returns the .desktop file ID or an empty string on failure.
@@ -12,10 +63,9 @@ pub fn get_default_browser() -> String {
 /// The same, or None when xdg-settings could not be asked, which is not the
 /// same as there being no default.
 pub fn ask_default_browser() -> Option<String> {
-    Command::new("timeout")
-        .args(["3", "xdg-settings", "get", "default-web-browser"])
-        .output()
-        .ok()
+    let mut command = limited(3, "xdg-settings");
+    command.args(["get", "default-web-browser"]);
+    answer_of(command)
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
@@ -324,6 +374,10 @@ fn clean_mimeapps_file(path: &std::path::Path) {
     }
 }
 
+fn refresh_database(tool: &str, applications: &std::path::Path, seconds: u32) {
+    let _ = limited(seconds, tool).arg(applications).status();
+}
+
 /// Removes the desktop file, the icon and Silo's lines in mimeapps.list, from
 /// the data folder Silo writes to and from ~/.local/share, where install.sh
 /// writes.
@@ -338,7 +392,7 @@ pub(crate) fn remove_registration() {
     for data in &data_dirs {
         let applications = data.join("applications");
         if std::fs::remove_file(applications.join(DESKTOP_FILENAME)).is_ok() {
-            let _ = Command::new("update-desktop-database").arg(&applications).status();
+            refresh_database("update-desktop-database", &applications, 10);
         }
         let _ = std::fs::remove_file(data.join("icons/hicolor/128x128/apps/com.nofaff.Silo.png"));
     }
@@ -354,6 +408,29 @@ mod tests {
         assert_eq!(replaced_by_silo("firefox.desktop".into()), Some("firefox.desktop".into()));
         assert_eq!(replaced_by_silo(DESKTOP_FILENAME.into()), None);
         assert_eq!(replaced_by_silo(String::new()), None);
+    }
+
+    #[test]
+    fn a_child_left_holding_the_output_does_not_hold_up_the_answer() {
+        let mut command = limited(1, "sh");
+        command.args(["-c", "echo hello; echo no >&2; sleep 6 & exit 3"]);
+        let started = std::time::Instant::now();
+        let answer = answer_of(command).expect("sh runs");
+        assert!(started.elapsed().as_secs() < 4, "waited for the child");
+        assert_eq!(answer.status.code(), Some(3));
+        assert_eq!((answer.stdout, answer.stderr), (b"hello\n".to_vec(), b"no\n".to_vec()));
+    }
+
+    #[test]
+    fn a_database_update_that_does_not_end_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let tool = folder.path().join("hangs");
+        std::fs::write(&tool, "#!/bin/sh\nsleep 6\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        refresh_database(tool.to_str().unwrap(), folder.path(), 1);
+        assert!(started.elapsed().as_secs() < 4, "waited for it");
     }
 
     #[test]
