@@ -133,6 +133,27 @@ pub fn address_of(arg: String) -> String {
     }
 }
 
+/// The same for an argument given in `folder`: a relative path that names a
+/// file there is that file's address. A path, relative or whole, names the file
+/// the system would open for it.
+pub fn address_given_in(arg: String, folder: Option<&std::path::Path>) -> String {
+    let path = !arg.contains("://") && !arg.starts_with('-');
+    // joining leaves a whole path as it is
+    let file = folder.filter(|_| path).map(|folder| folder.join(&arg)).filter(|f| f.is_file());
+    let Some(mut file) = file else {
+        return address_of(arg);
+    };
+    // an address drops `..` as text, which names another file when the folder
+    // before it is a link, so the links are followed first
+    if file.components().any(|c| c == std::path::Component::ParentDir)
+        && let (Some(parent), Some(name)) = (file.parent(), file.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        file = parent.join(name);
+    }
+    url::Url::from_file_path(&file).map(String::from).unwrap_or(arg)
+}
+
 /// What the picker says about a local file, and the rule its "Always" saves.
 #[derive(Debug)]
 pub struct FileText {
@@ -536,6 +557,30 @@ mod tests {
         }
         // a file that is not there still has an address
         assert_eq!(address_of("/nowhere/x.pdf".into()), "file:///nowhere/x.pdf");
+    }
+
+    #[test]
+    fn a_relative_path_to_a_file_is_opened_from_the_callers_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::fs::write(root.join("real/report #1.html"), "").unwrap();
+        std::fs::write(root.join("real/sub/a.html"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("real/sub"), root.join("link")).unwrap();
+        let file = |folder: &str, arg: &str| {
+            let address = address_given_in(arg.to_string(), Some(&root.join(folder)));
+            url::Url::parse(&address).ok().and_then(|u| u.to_file_path().ok())
+        };
+
+        assert_eq!(file("real", "report #1.html"), Some(root.join("real/report #1.html")));
+        assert_eq!(file("real", "./sub/a.html"), Some(root.join("real/sub/a.html")));
+        // `..` after a link goes up from where the link leads
+        assert_eq!(file(".", "link/../report #1.html"), Some(root.join("real/report #1.html")));
+        let whole = root.join("link/../report #1.html");
+        assert_eq!(file("real", whole.to_str().unwrap()), Some(root.join("real/report #1.html")));
+        for arg in ["missing.html", "sub", "--settings", "https://example.com", ""] {
+            assert_eq!(address_given_in(arg.to_string(), Some(&root.join("real"))), arg);
+        }
     }
 
     // -- helpers --

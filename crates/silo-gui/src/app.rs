@@ -78,7 +78,13 @@ fn on_command_line(
     }
 
     // Convert bare file paths to file:// URLs so the picker handles them
-    let args: Vec<String> = args.into_iter().map(silo_core::url::address_of).collect();
+    // a relative one is named from the folder of whoever ran Silo, which is not
+    // this program's own when the command was handed over by a second one
+    let folder = cmd.cwd();
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|a| silo_core::url::address_given_in(a, folder.as_deref()))
+        .collect();
 
     let url = args.iter().find(|a| {
         a.starts_with("http://") || a.starts_with("https://") || a.contains("://")
