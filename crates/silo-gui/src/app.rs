@@ -37,16 +37,7 @@ fn on_command_line(
     }
 
     // Convert bare file paths to file:// URLs so the picker handles them
-    let args: Vec<String> = args
-        .into_iter()
-        .map(|a| {
-            if a.starts_with('/') {
-                format!("file://{a}")
-            } else {
-                a
-            }
-        })
-        .collect();
+    let args: Vec<String> = args.into_iter().map(silo_core::url::address_of).collect();
 
     let url = args.iter().find(|a| {
         a.starts_with("http://") || a.starts_with("https://") || a.contains("://")

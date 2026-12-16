@@ -123,6 +123,16 @@ fn is_web_address(text: &str) -> bool {
     (lower.starts_with("http://") || lower.starts_with("https://")) && url::Url::parse(text).is_ok()
 }
 
+/// The address for what Silo was started with: an absolute path becomes a
+/// `file://` address, encoded so that a `#`, `?` or `%` in a name stays part of
+/// the name. Anything else is left as it is.
+pub fn address_of(arg: String) -> String {
+    match url::Url::from_file_path(&arg) {
+        Ok(address) => address.to_string(),
+        Err(()) => arg,
+    }
+}
+
 /// What the picker says about a local file, and the rule its "Always" saves.
 #[derive(Debug)]
 pub struct FileText {
@@ -505,6 +515,27 @@ mod tests {
         assert_eq!(text.hint, "Choose a browser to open Make File. Esc to close.");
         assert_eq!(text.heading, None);
         assert_eq!(text.rule_pattern, "");
+    }
+
+    // -- a file given as a plain path --
+
+    #[test]
+    fn a_plain_path_becomes_the_address_of_that_file() {
+        for name in ["C# notes.html", "100%41.txt", "what?.html", "My File.pdf"] {
+            let path = format!("/home/a/{name}");
+            let address = address_of(path.clone());
+            let back = url::Url::parse(&address).unwrap().to_file_path().unwrap();
+            assert_eq!(back, std::path::PathBuf::from(&path), "{address}");
+        }
+    }
+
+    #[test]
+    fn anything_but_an_absolute_path_is_left_as_given() {
+        for arg in ["https://example.com/a b#c", "file:///tmp/a%20b", "notes.html", "./a#b", "--settings", ""] {
+            assert_eq!(address_of(arg.to_string()), arg);
+        }
+        // a file that is not there still has an address
+        assert_eq!(address_of("/nowhere/x.pdf".into()), "file:///nowhere/x.pdf");
     }
 
     // -- helpers --
