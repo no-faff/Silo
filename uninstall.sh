@@ -46,16 +46,25 @@ if [ -x "${PROGRAM}" ] && grep -qaF -- '--keep-config' "${PROGRAM}" \
     exit "${status}"
 fi
 
-# Whether a desktop file of this name is there to be opened
-installed() {
+# The system's data folders as Silo reads them: whole paths only, the usual
+# ones when none is named, and those of Flatpak and Snap browsers
+data_dirs() {
     local dirs="" dir
     local IFS=:
-    # as Silo reads it: whole paths only, and the usual folders when it names none
     for dir in ${XDG_DATA_DIRS:-}; do
         case "${dir}" in /*) dirs="${dirs}:${dir}" ;; esac
     done
     dirs="${dirs:-:/usr/local/share:/usr/share}"
-    dirs="${DATA_HOME}${dirs}:${HOME}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share"
+    echo "${dirs#:}:${HOME}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/var/lib/snapd/desktop"
+}
+# xdg-settings sets only a browser whose desktop file is in these
+XDG_DATA_DIRS="$(data_dirs)"
+export XDG_DATA_DIRS
+
+# Whether a desktop file of this name is there to be opened
+installed() {
+    local dirs="${DATA_HOME}:${XDG_DATA_DIRS}" dir
+    local IFS=:
     for dir in ${dirs}; do
         if [ -f "${dir}/applications/$1" ]; then
             return 0
@@ -107,11 +116,15 @@ if [ "${current}" = "${DESKTOP_FILE}" ]; then
     fi
 fi
 
-# the program a link leads to goes too. rm says so if it cannot remove it
+# the program a link leads to goes too, and the link stays while it does
+left=""
 if [ -L "${PROGRAM}" ] && [ -e "${PROGRAM}" ]; then
-    rm -f -- "$(readlink -f "${PROGRAM}")" || true
+    target="$(readlink -f "${PROGRAM}")"
+    rm -f -- "${target}" || left="${target}"
 fi
-rm -f "${PROGRAM}"
+if [ -z "${left}" ]; then
+    rm -f "${PROGRAM}"
+fi
 
 for data in "${DATA_HOME}" "${HOME}/.local/share"; do
     rm -f "${data}/applications/${DESKTOP_FILE}"
@@ -139,4 +152,8 @@ if [ "${delete_config}" = yes ]; then
     echo "Config deleted."
 fi
 
+if [ -n "${left}" ]; then
+    echo "Silo's program, ${left}, could not be removed."
+    exit 1
+fi
 echo "Silo uninstalled."

@@ -54,6 +54,38 @@ fn read_aside(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, Rec
     (bytes, hears)
 }
 
+/// The system's data folders with those of Flatpak and Snap browsers, which a
+/// terminal or a service may not have in `XDG_DATA_DIRS`.
+fn with_export_dirs(xdg_dirs: Option<String>, home: Option<PathBuf>) -> String {
+    // as browser::system_dirs reads it
+    let named: Vec<&str> = xdg_dirs.iter().flat_map(|dirs| dirs.split(':')).collect();
+    let whole: Vec<&str> = named.into_iter().filter(|dir| dir.starts_with('/')).collect();
+    let mut dirs = if whole.is_empty() {
+        "/usr/local/share:/usr/share".to_string()
+    } else {
+        whole.join(":")
+    };
+    let exports = home
+        .map(|home| home.join(".local/share/flatpak/exports/share").display().to_string())
+        .into_iter()
+        .chain(["/var/lib/flatpak/exports/share".into(), "/var/lib/snapd/desktop".into()]);
+    for folder in exports {
+        if !dirs.split(':').any(|named| named.trim_end_matches('/') == folder) {
+            dirs = format!("{dirs}:{folder}");
+        }
+    }
+    dirs
+}
+
+/// `xdg-settings` with a time limit. It gets and sets only a browser whose
+/// desktop file is in the data folders it is shown.
+pub(crate) fn xdg_settings(seconds: u32) -> Command {
+    let mut command = limited(seconds, "xdg-settings");
+    let xdg_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    command.env("XDG_DATA_DIRS", with_export_dirs(xdg_dirs, dirs::home_dir()));
+    command
+}
+
 /// Queries xdg-settings for the current default browser with a 3-second
 /// timeout. Returns the .desktop file ID or an empty string on failure.
 pub fn get_default_browser() -> String {
@@ -63,7 +95,7 @@ pub fn get_default_browser() -> String {
 /// The same, or None when xdg-settings could not be asked, which is not the
 /// same as there being no default.
 pub fn ask_default_browser() -> Option<String> {
-    let mut command = limited(3, "xdg-settings");
+    let mut command = xdg_settings(3);
     command.args(["get", "default-web-browser"]);
     answer_of(command)
         .filter(|o| o.status.success())
@@ -408,6 +440,20 @@ mod tests {
         assert_eq!(replaced_by_silo("firefox.desktop".into()), Some("firefox.desktop".into()));
         assert_eq!(replaced_by_silo(DESKTOP_FILENAME.into()), None);
         assert_eq!(replaced_by_silo(String::new()), None);
+    }
+
+    #[test]
+    fn flatpak_and_snap_folders_are_added_once() {
+        let with = |dirs: Option<&str>| with_export_dirs(dirs.map(String::from), Some("/h".into()));
+        let exports = "/h/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/var/lib/snapd/desktop";
+        assert_eq!(with(None), format!("/usr/local/share:/usr/share:{exports}"));
+        assert_eq!(with(Some("")), with(None));
+        assert_eq!(with(Some(":relative")), with(None), "no whole path");
+        assert_eq!(with(Some("relative::/a")), with(Some("/a")), "whole paths only");
+        assert_eq!(
+            with(Some("/a:/var/lib/snapd/desktop/")),
+            "/a:/var/lib/snapd/desktop/:/h/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share"
+        );
     }
 
     #[test]

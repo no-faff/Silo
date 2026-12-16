@@ -206,7 +206,7 @@ fn outcome(choice: Choice, set: Result<(), String>, now: Option<&str>) -> Defaul
 
 /// Makes `id` the default browser, or says why xdg-settings would not.
 fn set_default(id: &str) -> Result<(), String> {
-    let mut command = register::limited(30, "xdg-settings");
+    let mut command = register::xdg_settings(30);
     command.args(["set", "default-web-browser", id]);
     let output = register::answer_of(command).ok_or("could not run xdg-settings")?;
     if output.status.success() {
