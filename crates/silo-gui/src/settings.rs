@@ -1444,6 +1444,15 @@ pub fn show_on_page(
             }
     });
 
+    // Enter in the address field does what Open does
+    // held weakly: the button's own handler holds the field
+    let open_from_field = open_btn.downgrade();
+    url_row.connect_entry_activated(move |_| {
+        if let Some(open) = open_from_field.upgrade() {
+            open.emit_clicked();
+        }
+    });
+
     open_browser_row.add_suffix(&open_btn);
 
     let redirect_row = adw::ActionRow::builder()
