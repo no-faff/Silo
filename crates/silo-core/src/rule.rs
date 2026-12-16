@@ -28,7 +28,7 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
 
     if let Some(ext) = pattern.strip_prefix("ext:") {
         let suffix = format!(".{ext}");
-        return path.ends_with(&suffix);
+        return read_path(&path).ends_with(&read_path(&suffix));
     }
 
     // The text is read as written: * and / mean themselves, and the path is
@@ -41,11 +41,8 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
             return false;
         }
         let path = read_path(&path);
-        // an internationalised domain is stored in its xn-- form, so the text
-        // is also looked for in the domain as a person reads it
-        let (unicode_domain, _) = idna::domain_to_unicode(&domain);
         return format!("{domain}{path}").contains(text)
-            || format!("{unicode_domain}{path}").contains(text);
+            || format!("{}{path}", read_domain(&domain)).contains(text);
     }
 
     match pattern.find('/') {
@@ -57,9 +54,15 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
             let domain_part = &pattern[..idx];
             let path_part = &pattern[idx..]; // includes the leading /
 
-            domain_matches(domain_part, &domain) && path_matches(&path, path_part)
+            domain_matches(domain_part, &domain) && path_matches(&read_path(&path), path_part)
         }
     }
+}
+
+/// A domain as a person reads it. A link holds an internationalised domain in
+/// its xn-- form.
+fn read_domain(domain: &str) -> String {
+    idna::domain_to_unicode(domain).0
 }
 
 /// A path as a person reads it, in lower case: %20 is a space and %C3%A9 is
@@ -70,7 +73,8 @@ fn read_path(path: &str) -> String {
 
 /// Text with its percent-escapes decoded, keeping its capitals. An encoded /,
 /// ? or # stays encoded, as it is part of a name and not a place where the
-/// path divides or ends.
+/// path divides or ends. So does a byte that is not UTF-8 text, so that two
+/// such bytes are not read as the same one.
 fn decode_percent(text: &str) -> String {
     const KEPT: [&str; 3] = ["%2f", "%3f", "%23"];
     let lower = text.to_ascii_lowercase();
@@ -82,7 +86,12 @@ fn decode_percent(text: &str) -> String {
             .filter_map(|kept| lower[at..].find(kept).map(|found| at + found))
             .min();
         let end = next.unwrap_or(text.len());
-        read.push_str(&percent_decode_str(&text[at..end]).decode_utf8_lossy());
+        for chunk in percent_decode_str(&text[at..end]).collect::<Vec<u8>>().utf8_chunks() {
+            read.push_str(chunk.valid());
+            for byte in chunk.invalid() {
+                read.push_str(&format!("%{byte:02X}"));
+            }
+        }
         if let Some(found) = next {
             read.push_str(&text[found..found + 3]);
         }
@@ -91,9 +100,13 @@ fn decode_percent(text: &str) -> String {
     read
 }
 
-/// Matches a domain against a pattern. Supports exact, www prefix and
-/// wildcard subdomains.
+/// Matches a domain against a pattern, each as written or each as a person
+/// reads it. Supports exact, www prefix and wildcard subdomains.
 fn domain_matches(pattern: &str, domain: &str) -> bool {
+    same_domain(pattern, domain) || same_domain(&read_domain_pattern(pattern), &read_domain(domain))
+}
+
+fn same_domain(pattern: &str, domain: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("*.") {
         domain.ends_with(&format!(".{suffix}"))
     } else {
@@ -104,16 +117,19 @@ fn domain_matches(pattern: &str, domain: &str) -> bool {
 /// Matches a URL path against a path pattern.
 /// Without wildcards, acts as a prefix match.
 /// With a trailing /*, requires at least one segment after the prefix.
+/// `url_path` is given as read, and `pattern` as written, so that an encoded
+/// asterisk is not taken for the wildcard.
 fn path_matches(url_path: &str, pattern: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("/*") {
         // Wildcard: must match prefix and have something after it
-        if let Some(rest) = url_path.strip_prefix(prefix) {
+        if let Some(rest) = url_path.strip_prefix(&read_path(prefix)) {
             rest.starts_with('/')
         } else {
             false
         }
     } else {
         // Prefix match on path boundary: exact or followed by /
+        let pattern = read_path(pattern);
         url_path == pattern
             || url_path.starts_with(&format!("{pattern}/"))
     }
@@ -201,10 +217,37 @@ fn unlisted_profile(all: &[BrowserEntry], wanted: &BrowserRef) -> Option<Browser
     })
 }
 
-/// Whether two patterns are one rule: capitals do not tell them apart, as
-/// they do not change what a pattern matches.
+/// Whether two patterns are one rule: capitals do not tell them apart, nor
+/// does writing a domain or a path encoded, as neither changes what a pattern
+/// matches.
 fn same_pattern(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    read_pattern(a) == read_pattern(b)
+}
+
+/// A pattern with its domain and path as a person reads them, in lower case.
+/// The closing /* stays apart from an encoded asterisk.
+fn read_pattern(pattern: &str) -> (String, bool) {
+    let pattern = pattern.to_lowercase();
+    if pattern.starts_with(CONTAINS) {
+        return (pattern, false);
+    }
+    if pattern.starts_with("ext:") {
+        return (read_path(&pattern), false);
+    }
+    let (written, wildcard) = match pattern.strip_suffix("/*") {
+        Some(prefix) => (prefix, true),
+        None => (pattern.as_str(), false),
+    };
+    let (domain, path) = written.split_at(written.find('/').unwrap_or(written.len()));
+    (format!("{}{}", read_domain_pattern(domain), read_path(path)), wildcard)
+}
+
+/// A rule's domain as a person reads it, keeping a leading `*.`.
+fn read_domain_pattern(pattern: &str) -> String {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => format!("*.{}", read_domain(suffix)),
+        None => read_domain(pattern),
+    }
 }
 
 /// Adds `new`, or saves it over the rule being edited, which was listed at
@@ -214,7 +257,12 @@ pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rul
     if let Some(at) = edited
         && same_pattern(&rules[at].pattern, &new.pattern)
     {
-        rules[at] = new;
+        rules[at] = new.clone();
+        // the pattern encoded another way would take the edited rule's links
+        rules.retain(|r| {
+            !same_pattern(&r.pattern, &new.pattern)
+                || r.pattern.to_lowercase() == new.pattern.to_lowercase()
+        });
         return;
     }
     let at = edited.or_else(|| rules.iter().position(|r| same_pattern(&r.pattern, &new.pattern)));
@@ -389,19 +437,8 @@ fn address_text(typed: &str) -> String {
     };
     let address = format!("{host}{path}");
     let decoded = decode_percent(&address);
-    let keep_typed = has_escape(&decoded) || (decoded.contains('\u{FFFD}') && !address.contains('\u{FFFD}'));
+    let keep_typed = decode_percent(&decoded) != decoded;
     if keep_typed { address } else { decoded }.trim().to_string()
-}
-
-/// Whether the text holds a percent-escape other than an encoded /, ? or #.
-fn has_escape(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.windows(3).any(|w| {
-        w[0] == b'%'
-            && w[1].is_ascii_hexdigit()
-            && w[2].is_ascii_hexdigit()
-            && !matches!(&w[1..], b"2f" | b"2F" | b"3f" | b"3F" | b"23")
-    })
 }
 
 fn is_scheme(text: &str) -> bool {
@@ -1123,6 +1160,104 @@ mod tests {
         assert!(url_matches(&domain, &path, "contains:xn--"));
         assert!(!url_matches(&domain, &path, "contains:berlin"));
         assert!(link_matches("https://example.org/münchen", "contains:münchen"));
+    }
+
+    // -- domain and path rules in the person's own letters --
+
+    #[test]
+    fn a_domain_rule_matches_however_the_domain_is_written() {
+        for link in ["https://münchen.de/x", "https://xn--mnchen-3ya.de/x", "https://WWW.MÜNCHEN.de/x"] {
+            // mu\u{308} is a u followed by a combining diaeresis
+            for pattern in ["münchen.de", "MÜNCHEN.de", "xn--mnchen-3ya.de", "mu\u{308}nchen.de", "münchen.de/x"] {
+                assert!(link_matches(link, pattern), "{pattern} did not match {link}");
+            }
+        }
+        assert!(link_matches("https://a.münchen.de/", "*.münchen.de"));
+        assert!(link_matches("https://a.münchen.de/", "*.xn--mnchen-3ya.de"));
+        assert!(!link_matches("https://münchen.de/", "*.münchen.de"));
+        assert!(!link_matches("https://munchen.de/", "münchen.de"));
+        assert!(!link_matches("https://evilmünchen.de/", "münchen.de"));
+    }
+
+    #[test]
+    fn a_path_rule_matches_with_the_path_encoded_or_read() {
+        let link = "https://e.org/My%20Docs/caf%C3%A9/a.pdf";
+        for pattern in [
+            "e.org/my docs",
+            "e.org/my%20docs",
+            "e.org/My Docs/café",
+            "e.org/my%20docs/caf%C3%A9",
+            "e.org/my docs/*",
+            "e.org/my docs/café/*",
+        ] {
+            assert!(link_matches(link, pattern), "{pattern} did not match");
+        }
+        assert!(!link_matches(link, "e.org/my doc"));
+        assert!(!link_matches(link, "e.org/my docs/café/a.pdf/*"));
+        // an encoded slash is part of a name, not a place where the path divides
+        assert!(!link_matches("https://e.org/a%2Fb", "e.org/a/b"));
+        assert!(!link_matches("https://e.org/a%2Fb/c", "e.org/a"));
+        assert!(link_matches("https://e.org/a%2Fb", "e.org/a%2fb"));
+    }
+
+    #[test]
+    fn escapes_that_are_not_text_are_told_apart() {
+        assert!(link_matches("https://e.org/my%20caf%E9", "e.org/my caf%e9"));
+        assert!(!link_matches("https://e.org/caf%E8", "e.org/caf%e9"));
+        assert!(!link_matches("https://e.org/caf%FF", "e.org/caf%e9"));
+        assert!(!link_matches("https://e.org/x.%E8", "ext:%e9"));
+        assert!(link_matches("https://e.org/caf%E9", "contains:caf%e9"));
+    }
+
+    #[test]
+    fn an_encoded_asterisk_in_a_path_rule_is_not_the_wildcard() {
+        assert!(link_matches("https://e.org/wiki/%2A", "e.org/wiki/%2a"));
+        assert!(!link_matches("https://e.org/wiki/Anything", "e.org/wiki/%2a"));
+    }
+
+    #[test]
+    fn two_spellings_of_one_rule_are_one_rule() {
+        for (first, second) in [
+            ("münchen.de", "xn--mnchen-3ya.de"),
+            ("*.münchen.de", "*.xn--mnchen-3ya.de"),
+            ("e.org/my docs", "e.org/my%20docs"),
+            ("e.org/café/*", "e.org/caf%C3%A9/*"),
+            ("ext:résumé", "ext:r%C3%A9sum%C3%A9"),
+        ] {
+            let mut rules = vec![rule(first), rule("a.com")];
+            put_rule(&mut rules, None, exception_rule(second));
+            assert_eq!(patterns(&rules), [second, "a.com"]);
+        }
+        // the wildcard and an encoded asterisk are two rules
+        let mut rules = vec![rule("e.org/wiki/*")];
+        put_rule(&mut rules, None, rule("e.org/wiki/%2A"));
+        assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn an_edited_rule_leaves_no_other_spelling_to_take_its_links() {
+        let typed = rule("münchen.de");
+        let saved = rule("xn--mnchen-3ya.de");
+        let mut rules = vec![typed, saved.clone(), rule("a.com")];
+        put_rule(&mut rules, Some((1, &saved)), exception_rule("xn--mnchen-3ya.de"));
+        assert_eq!(patterns(&rules), ["xn--mnchen-3ya.de", "a.com"]);
+        assert!(rules[0].browser.is_none());
+    }
+
+    #[test]
+    fn a_pasted_address_with_a_byte_that_is_not_text_matches_its_link() {
+        let url = "https://e.org/my%20caf%E9";
+        let saved = clean_pattern(&format!("contains:{url}"));
+        assert_eq!(saved, "contains:e.org/my caf%E9");
+        assert!(link_matches(url, &saved));
+        assert_eq!(clean_pattern(&saved), saved);
+    }
+
+    #[test]
+    fn an_extension_rule_matches_an_accented_extension() {
+        assert!(link_matches("file:///home/a/x.r%C3%A9sum%C3%A9", "ext:résumé"));
+        assert!(link_matches("https://e.org/x.r%C3%A9sum%C3%A9", "ext:RÉSUMÉ"));
+        assert!(!link_matches("https://e.org/x.resume", "ext:résumé"));
     }
 
     #[test]
