@@ -364,11 +364,18 @@ pub fn delete_rule(rules: &mut Vec<Rule>, at: usize, rule: &Rule) {
     }
 }
 
-/// Whether the Rules page's filter box leaves a rule listed: its pattern or its
-/// browser line holds the text, whatever the case.
+/// Whether the Rules page's filter box leaves a rule listed: its pattern, as
+/// saved or as a person reads it, or its browser line holds the text, whatever
+/// the case.
 pub fn matches_filter(pattern: &str, browser_line: &str, filter: &str) -> bool {
     let filter = filter.trim().to_lowercase();
-    pattern.to_lowercase().contains(&filter) || browser_line.to_lowercase().contains(&filter)
+    let (mut read, wildcard) = read_pattern(pattern);
+    if wildcard {
+        read.push_str("/*");
+    }
+    pattern.to_lowercase().contains(&filter)
+        || read.contains(&filter)
+        || browser_line.to_lowercase().contains(&filter)
 }
 
 /// Cleans what was typed into the rule dialog's pattern field: surrounding
@@ -1049,6 +1056,17 @@ mod tests {
         assert!(!matches_filter("example.com", "Brave", "choc"));
         // not across the two lines
         assert!(!matches_filter("example.com", "Brave", "combrave"));
+    }
+
+    #[test]
+    fn the_filter_finds_a_rule_by_its_pattern_as_read() {
+        assert!(matches_filter("xn--mnchen-3ya.de", "Brave", "münchen"));
+        assert!(matches_filter("*.xn--mnchen-3ya.de", "Brave", "MÜNCHEN"));
+        assert!(matches_filter("e.org/my%20docs", "Brave", "my docs"));
+        assert!(matches_filter("xn--mnchen-3ya.de", "Brave", "xn--"));
+        assert!(!matches_filter("xn--mnchen-3ya.de", "Brave", "berlin"));
+        assert!(matches_filter("e.org/my%20docs/*", "Brave", "my docs/*"));
+        assert!(matches_filter("xn--mnchen-3ya.de/*", "Brave", "münchen.de/*"));
     }
 
     #[test]
