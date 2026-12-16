@@ -20,7 +20,9 @@ def read_message():
 
 def main():
     msg = read_message()
-    if msg and "url" in msg:
+    url = msg.get("url") if isinstance(msg, dict) else None
+    # Silo would read a value starting with "-" as one of its options
+    if isinstance(url, str) and not url.startswith("-"):
         silo_bin = shutil.which("silo")
         if not silo_bin:
             fallback = os.path.expanduser("~/.local/bin/silo")
@@ -28,7 +30,7 @@ def main():
                 silo_bin = fallback
 
         if silo_bin:
-            subprocess.Popen([silo_bin, msg["url"]])
+            subprocess.Popen([silo_bin, url])
 
 
 if __name__ == "__main__":

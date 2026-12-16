@@ -33,8 +33,9 @@ pub fn run() -> gtk::glib::ExitCode {
 }
 
 /// Whether the arguments ask for Silo to be uninstalled, and if so whether to
-/// keep the settings. Only when there is nothing else among them, so that no
-/// link handed to Silo can ask for it.
+/// keep the settings. Only when there is nothing else among them. These are
+/// this process's own arguments, so one handed over to a running Silo cannot
+/// ask, and the extension's helper passes on nothing that starts with "-".
 fn uninstall_requested(args: &[String]) -> Option<bool> {
     // uninstall.sh looks for this word in the program to learn whether it can
     // uninstall itself. black_box keeps it there as text: an optimised build
