@@ -284,8 +284,10 @@ fn named_data_dir(exec: &str) -> Option<Option<std::path::PathBuf>> {
 }
 
 /// Words that many browsers and folders share, so they tell nothing apart.
-const COMMON_WORDS: [&str; 8] =
-    ["browser", "chrome", "chromium", "google", "stable", "desktop", "appimage", "flatpak"];
+const COMMON_WORDS: [&str; 13] = [
+    "browser", "chrome", "chromium", "google", "stable", "desktop", "appimage", "flatpak", "linux",
+    "amd64", "arm64", "aarch64", "portable",
+];
 
 /// Words that name a release channel. A build keeps its profiles apart from
 /// its browser's other channels.
@@ -298,27 +300,42 @@ fn parts_of(name: &str) -> impl Iterator<Item = String> {
     name.split(['.', '-', '_', ' ']).map(str::to_lowercase)
 }
 
+/// Parts of a name that say where or how it was built, and nothing about
+/// which browser it is.
+const PACKAGING_WORDS: [&str; 6] = ["x86", "bin", "app", "lib", "opt", "usr"];
+
+/// The words of a name that tell one browser from another.
 fn words_of(name: &str) -> impl Iterator<Item = String> {
     parts_of(name).filter(|w| {
-        w.len() >= 4 && !COMMON_WORDS.contains(&w.as_str()) && !CHANNELS.contains(&w.as_str())
+        w.len() >= 3
+            && !w.chars().all(|c| c.is_ascii_digit())
+            && !COMMON_WORDS.contains(&w.as_str())
+            && !CHANNELS.contains(&w.as_str())
+            && !PACKAGING_WORDS.contains(&w.as_str())
     })
 }
 
-/// The channel words in a name. An app ID's first part is a domain ending,
-/// so the `dev` of `dev.acme.Surfer` names no channel.
-fn channel_of(name: &str) -> std::collections::BTreeSet<String> {
-    let name = match name.split_once('.') {
+/// A name without the domain ending an app ID starts with, such as the `dev`
+/// of `dev.acme.Surfer`, which is no word of the browser's name.
+fn without_domain_ending(name: &str) -> &str {
+    match name.split_once('.') {
         Some((first, rest)) if rest.contains('.') && first.chars().all(char::is_alphabetic) => rest,
         _ => name,
-    };
+    }
+}
+
+/// The channel words in a name. An app ID has its domain ending taken off
+/// first.
+fn channel_of(name: &str) -> std::collections::BTreeSet<String> {
     parts_of(name).filter(|w| CHANNELS.contains(&w.as_str())).collect()
 }
 
 /// The one folder under `bases` that holds Chromium profiles and is named after
 /// the browser. A folder with the whole name of the desktop ID or the program
-/// comes first, then one of the same release channel sharing a word with
-/// either. None if no folder does or more than one, as a wrong one would open
-/// the browser in another's profile.
+/// comes first, then one whose distinguishing words are all among those of one
+/// of them. Where the folders looked in are shared with other programs, either
+/// has to be of the browser's release channel. None if no folder does or
+/// more than one, as a wrong one would open the browser in another's profile.
 fn folder_named_after(
     desktop_id: &str,
     exec: &str,
@@ -329,22 +346,55 @@ fn folder_named_after(
     let program = words.iter().find(|w| {
         !w.contains('=') && std::path::Path::new(w).file_name().is_some_and(|n| n != "env")
     });
+    // for a Flatpak the program is what runs inside it, named by --command,
+    // and the end of the app ID names it too. Its folders are all its own
+    let install = crate::firefox::install_of(exec);
+    let own_folders = !matches!(install, crate::firefox::Install::Native);
+    let app = match install {
+        crate::firefox::Install::Flatpak(app) => Some(app),
+        _ => None,
+    };
+    let program = match app {
+        Some(_) => words.iter().enumerate().find_map(|(at, w)| match w.strip_prefix("--command") {
+            Some("") => words.get(at + 1),
+            Some(rest) => rest.strip_prefix('=').map(|_| w),
+            None => None,
+        }),
+        None => program,
+    };
+    let program = program.map(|p| p.strip_prefix("--command=").unwrap_or(p));
     let linked = program
+        .filter(|_| app.is_none())
         .and_then(|p| crate::launcher::find_on_path(p, path))
         .and_then(|p| std::fs::canonicalize(p).ok());
     let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
-    let names: Vec<String> = [
-        Some(id.into()),
-        program.and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy()),
-        linked.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|name| name.to_lowercase())
-    .collect();
-    let own: std::collections::HashSet<String> = names.iter().flat_map(|n| words_of(n)).collect();
+    let file_name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    // the desktop ID and app ID start with a domain ending where they are app
+    // IDs. A program's file name does only where it is one of them
+    let ids = [Some(id.to_string()), app.clone()];
+    let others = [
+        app.as_deref().and_then(|app| app.rsplit('.').next()).map(str::to_string),
+        program.and_then(|p| file_name(std::path::Path::new(p))),
+        linked.as_deref().and_then(file_name),
+    ];
+    let names: Vec<String> =
+        ids.iter().chain(&others).flatten().map(|name| name.to_lowercase()).collect();
+    let told: Vec<String> = ids
+        .iter()
+        .flatten()
+        .map(|id| without_domain_ending(&id.to_lowercase()).to_string())
+        .chain(others.iter().flatten().map(|name| {
+            let is_id = ids.iter().flatten().any(|i| i.eq_ignore_ascii_case(name));
+            let name = name.to_lowercase();
+            if is_id { without_domain_ending(&name).to_string() } else { name }
+        }))
+        .collect();
+    let distinguishing = |name: &str| -> std::collections::BTreeSet<String> {
+        words_of(name).collect()
+    };
+    let own: Vec<_> = told.iter().map(|n| distinguishing(n)).filter(|w| !w.is_empty()).collect();
     let channel: std::collections::BTreeSet<String> =
-        names.iter().flat_map(|n| channel_of(n)).collect();
+        told.iter().flat_map(|n| channel_of(n)).collect();
 
     let folders: Vec<(String, std::path::PathBuf)> = bases
         .iter()
@@ -356,7 +406,9 @@ fn folder_named_after(
         .collect();
     let only = |is_named: &dyn Fn(&str) -> bool| {
         let mut matching = folders.iter().filter(|(name, folder)| {
-            is_named(name) && !detect_chromium_profiles(&folder.join("Local State")).is_empty()
+            (own_folders || channel_of(without_domain_ending(name)) == channel)
+                && is_named(name)
+                && !detect_chromium_profiles(&folder.join("Local State")).is_empty()
         });
         let found = matching.next()?;
         Some(matching.next().is_none().then(|| found.1.clone()))
@@ -364,7 +416,10 @@ fn folder_named_after(
     // a whole name that matches settles it, even where two folders have one
     only(&|name| names.contains(&name.to_lowercase()))
         .or_else(|| {
-            only(&|name| channel_of(name) == channel && words_of(name).any(|w| own.contains(&w)))
+            only(&|name| {
+                let words = distinguishing(without_domain_ending(&name.to_lowercase()));
+                !words.is_empty() && own.iter().any(|own| words.is_subset(own))
+            })
         })
         .flatten()
 }
@@ -1306,7 +1361,6 @@ mod tests {
 
     #[test]
     fn another_chromium_browser_is_found_by_the_name_of_its_folder() {
-        let de = chromium_entry("foo-browser.desktop", "/opt/foo/foo-browser %U");
         let found = |folders: &[&str]| {
             let dir = tempfile::TempDir::new().unwrap();
             for folder in folders {
@@ -1316,13 +1370,11 @@ mod tests {
         };
         assert_eq!(found(&["foobar-browser"]), [dir_args("Default")]);
         // two folders could be its own, so neither is taken
-        assert_eq!(found(&["foobar-notes", "net.foobar.app"]), ["one entry"]);
+        assert_eq!(found(&["foobar-chrome", "net.foobar.app"]), ["one entry"]);
         // another program's folder, and one sharing only a common word
         assert_eq!(found(&["Code", "some-browser"]), ["one entry"]);
-        // words shorter than four letters do not count
-        let dir = tempfile::TempDir::new().unwrap();
-        state(dir.path(), ".config/foo", &[("Default", "A")], None);
-        assert_eq!(opens(&de, dir.path()), ["one entry"]);
+        // words shorter than three letters do not count
+        assert!(!takes("xy-qz.desktop", "xy-qz %U", "qz"));
     }
 
     #[test]
@@ -1462,6 +1514,55 @@ mod tests {
         }
     }
 
+    /// Whether `id` running `exec` takes `folder`, the only one with profiles.
+    fn takes(id: &str, exec: &str, folder: &str) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), &format!(".config/{folder}"), &[("Default", "A")], None);
+        folder_named_after(id, exec, &[dir.path().join(".config")], &[]).is_some()
+    }
+
+    #[test]
+    fn one_shared_word_does_not_make_another_browsers_folder() {
+        assert!(!takes("acme-surfer.desktop", "surfer %U", "acme-mail"));
+        assert!(!takes("acme.desktop", "acme %U", "acme-mail"));
+        assert!(takes("com.acme.Surfer.desktop", "surf %U", "acme-surfer"));
+        assert!(takes("x.desktop", "/o/Acme-Surfer-2.1-linux-amd64.AppImage %U", "acme-surfer"));
+    }
+
+    #[test]
+    fn a_folder_is_taken_when_all_its_words_are_the_browsers() {
+        let appimage = "/a/Acme-Surfer-130.0.6723.58-x86_64.AppImage %U";
+        assert!(takes("x.desktop", appimage, "acme-surfer"));
+        assert!(takes("flashpeak-slimjet.desktop", "flashpeak-slimjet %U", "slimjet"));
+        assert!(!takes("acme-web.desktop", "acme-web %U", "acme-pdf"));
+        // a program named by its app ID has one all the same
+        assert!(takes("dev.acme.Surfer.desktop", "/usr/bin/dev.acme.Surfer %U", "surfer"));
+        // the start of another program's file name is no domain ending
+        assert!(!takes("x.desktop", "/a/Acme.Mail.AppImage %U", "mail-two"));
+        assert!(takes("x.desktop", "/a/Acme.Mail.AppImage %U", "acme-mail"));
+    }
+
+    #[test]
+    fn a_browser_with_folders_of_its_own_needs_no_matching_channel() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".var/app/org.acme.Surfer.Beta/config/surfer", &[("Default", "A")], None);
+        let exec = "/usr/bin/flatpak run --command=surfer org.acme.Surfer.Beta @@u %U @@";
+        let de = chromium_entry("org.acme.Surfer.Beta.desktop", exec);
+        assert_eq!(opens(&de, dir.path()), [dir_args("Default")]);
+        // by another desktop file, the whole app ID still names it
+        let other = tempfile::TempDir::new().unwrap();
+        state(other.path(), ".var/app/com.acme.Surfer/config/acme-surfer", &[("Default", "A")], None);
+        let de = chromium_entry("surfer-work.desktop", "/var/lib/flatpak/exports/bin/com.acme.Surfer %U");
+        assert_eq!(opens(&de, other.path()), [dir_args("Default")]);
+    }
+
+    #[test]
+    fn a_folder_of_the_whole_name_is_of_the_browsers_channel() {
+        assert!(!takes("foo-beta.desktop", "foo %U", "foo"));
+        assert!(takes("foo-beta.desktop", "foo %U", "foo-beta"));
+        assert!(takes("foo.desktop", "foo %U", "foo"));
+    }
+
     #[test]
     fn each_build_of_an_unlisted_browser_finds_its_own_folder() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1540,6 +1641,17 @@ mod tests {
         );
 
         assert_eq!(opens(&de, dir.path()), [dir_args("Default")]);
+    }
+
+    #[test]
+    fn a_flatpak_is_named_by_its_command_and_the_end_of_its_app_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        state(dir.path(), ".var/app/dev.acme.Surfer/config/surfer", &[("Default", "A")], None);
+        for run in ["--command=surfer dev.acme.Surfer", "--command surfer dev.acme.Surfer", "dev.acme.Surfer"] {
+            let exec = format!("/usr/bin/flatpak run {run} @@u %U @@");
+            let de = chromium_entry("dev.acme.Surfer.desktop", &exec);
+            assert_eq!(opens(&de, dir.path()), [dir_args("Default")], "{run}");
+        }
     }
 
     #[test]
