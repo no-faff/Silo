@@ -327,6 +327,16 @@ fn keeps_entry(default: &DefaultBrowser, kept_config: bool, removed: bool) -> bo
     !removed && opens_links
 }
 
+/// Removes `~/.local/bin/silo` where it is a link that no longer leads
+/// anywhere, as it is once the program it led to has been removed.
+fn remove_dead_link(home: &Path) {
+    let link = home.join(".local/bin/silo");
+    let is_link = link.symlink_metadata().is_ok_and(|m| m.is_symlink());
+    if is_link && matches!(link.try_exists(), Ok(false)) {
+        let _ = std::fs::remove_file(&link);
+    }
+}
+
 /// Uninstalls Silo, going on past whatever fails, and says what happened.
 pub fn uninstall(keep_config: bool) -> Report {
     let config = crate::config::load();
@@ -338,6 +348,9 @@ pub fn uninstall(keep_config: bool) -> Report {
         remove_config();
     }
     let program = remove_program();
+    if let Some(home) = dirs::home_dir() {
+        remove_dead_link(&home);
+    }
     // While Silo may still be the default and its program is still there, the
     // entry stays, so that links go on opening
     if !keeps_entry(&default, keep_config, program.is_ok()) {
@@ -612,6 +625,34 @@ mod tests {
         for folder in HELPER_MANIFEST_DIRS {
             assert!(uninstall.contains(folder), "uninstall.sh does not name {folder}");
         }
+    }
+
+    #[test]
+    fn only_a_link_that_leads_nowhere_is_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let link = home.path().join(".local/bin/silo");
+        let program = home.path().join("apps/silo");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "").unwrap();
+
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        remove_dead_link(home.path());
+        assert!(link.exists(), "its program is there");
+
+        std::fs::remove_file(&program).unwrap();
+        remove_dead_link(home.path());
+        assert!(link.symlink_metadata().is_err(), "the link is left");
+
+        std::fs::write(&link, "").unwrap();
+        remove_dead_link(home.path());
+        assert!(link.exists(), "a program, not a link");
+
+        // a link to itself cannot be followed, so nothing is known of its end
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        remove_dead_link(home.path());
+        assert!(link.symlink_metadata().is_ok(), "removed without knowing");
     }
 
     #[test]

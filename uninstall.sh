@@ -107,6 +107,10 @@ if [ "${current}" = "${DESKTOP_FILE}" ]; then
     fi
 fi
 
+# the program a link leads to goes too. rm says so if it cannot remove it
+if [ -L "${PROGRAM}" ] && [ -e "${PROGRAM}" ]; then
+    rm -f -- "$(readlink -f "${PROGRAM}")" || true
+fi
 rm -f "${PROGRAM}"
 
 for data in "${DATA_HOME}" "${HOME}/.local/share"; do
