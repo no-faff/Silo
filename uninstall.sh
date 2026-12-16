@@ -48,12 +48,16 @@ fi
 
 # Whether a desktop file of this name is there to be opened
 installed() {
-    local dirs dir
-    dirs="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-    dirs="${DATA_HOME}:${dirs}:${HOME}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share"
+    local dirs="" dir
     local IFS=:
+    # as Silo reads it: whole paths only, and the usual folders when it names none
+    for dir in ${XDG_DATA_DIRS:-}; do
+        case "${dir}" in /*) dirs="${dirs}:${dir}" ;; esac
+    done
+    dirs="${dirs:-:/usr/local/share:/usr/share}"
+    dirs="${DATA_HOME}${dirs}:${HOME}/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share"
     for dir in ${dirs}; do
-        if [ -n "${dir}" ] && [ -f "${dir}/applications/$1" ]; then
+        if [ -f "${dir}/applications/$1" ]; then
             return 0
         fi
     done

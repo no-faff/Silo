@@ -178,6 +178,18 @@ fn read_local_state(local_state_path: &std::path::Path) -> (Vec<(String, String)
     (profiles, last_used)
 }
 
+/// The applications folders of `XDG_DATA_DIRS`. As the XDG base directory
+/// spec says, a part that is not a whole path is passed over and an empty
+/// variable means the `usual` folders. One with no usable part means them too.
+fn system_dirs(xdg_dirs: Option<String>, usual: [&str; 2]) -> Vec<std::path::PathBuf> {
+    let named = xdg_dirs.unwrap_or_default();
+    let mut folders: Vec<&str> = named.split(':').filter(|dir| dir.starts_with('/')).collect();
+    if folders.is_empty() {
+        folders = usual.to_vec();
+    }
+    folders.iter().map(|dir| std::path::Path::new(dir).join("applications")).collect()
+}
+
 /// The folders desktop files are read from, the person's own first. Where two
 /// hold a file of one name, the first is the one that counts.
 pub(crate) fn desktop_dirs() -> Vec<std::path::PathBuf> {
@@ -199,14 +211,7 @@ fn ordered_desktop_dirs(
         dirs.push(data_home.join("applications"));
     }
 
-    if let Some(xdg_dirs) = xdg_dirs {
-        for dir in xdg_dirs.split(':') {
-            dirs.push(std::path::PathBuf::from(dir).join("applications"));
-        }
-    } else {
-        dirs.push("/usr/local/share/applications".into());
-        dirs.push("/usr/share/applications".into());
-    }
+    dirs.extend(system_dirs(xdg_dirs, ["/usr/local/share", "/usr/share"]));
 
     // flatpak
     if let Some(home) = home {
@@ -437,13 +442,7 @@ fn listing_dirs(
     xdg_dirs: Option<String>,
     home: Option<std::path::PathBuf>,
 ) -> Vec<std::path::PathBuf> {
-    let mut dirs: Vec<std::path::PathBuf> = match xdg_dirs {
-        Some(xdg_dirs) => xdg_dirs
-            .split(':')
-            .map(|dir| std::path::Path::new(dir).join("applications"))
-            .collect(),
-        None => vec!["/usr/share/applications".into(), "/usr/local/share/applications".into()],
-    };
+    let mut dirs = system_dirs(xdg_dirs, ["/usr/share", "/usr/local/share"]);
     if let Some(data_home) = data_home {
         dirs.push(data_home.join("applications"));
     }
@@ -683,6 +682,20 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join(name)
+    }
+
+    #[test]
+    fn an_empty_data_dirs_variable_means_the_usual_folders() {
+        for order in [ordered_desktop_dirs, listing_dirs] {
+            let dirs = |xdg: &str| order(None, Some(xdg.to_string()), None);
+            let unset = order(None, None, None);
+            assert_eq!(dirs(""), unset);
+            assert_eq!(dirs(":"), unset);
+            let named = dirs("/x::relative:/y:");
+            assert!(named.contains(&"/x/applications".into()));
+            assert!(named.contains(&"/y/applications".into()));
+            assert!(named.iter().all(|d| d.is_absolute()), "{named:?}");
+        }
     }
 
     #[test]
