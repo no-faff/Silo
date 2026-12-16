@@ -295,7 +295,11 @@ pub fn show(
 
     watch_config(&list, &window);
 
-    // modal so it takes focus even when settings is open behind
+    // modal so it takes focus even when settings is open behind. A modal
+    // window takes all input from the other windows of its group, and the
+    // Settings window is modal too, so the picker has a group of its own
+    // and neither blocks the other.
+    gtk::WindowGroup::new().add_window(&window);
     window.set_modal(true);
     window.present();
 
