@@ -816,7 +816,9 @@ fn stay_for_settings(
     settings.connect_unrealize(move |_| {
         let (app, picker, state) = (app.clone(), picker.clone(), state.clone());
         gtk::glib::idle_add_local_once(move || {
-            let Some(picker) = picker.upgrade() else {
+            // a picker that has closed can still be held, and presenting it
+            // would leave an unseen window that takes the keys
+            let Some(picker) = picker.upgrade().filter(|p| p.is_realized()) else {
                 return;
             };
             // Settings is sometimes replaced by a new window
