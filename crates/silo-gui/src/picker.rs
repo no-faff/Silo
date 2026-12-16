@@ -1,6 +1,7 @@
 use adw::prelude::*;
 use silo_core::browser::BrowserEntry;
-use silo_core::config::{self, BrowserRef, Config, Rule};
+use silo_core::config::{self, BrowserRef, Config};
+use silo_core::rule::{Gone, Route};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::rc::Rc;
@@ -63,6 +64,17 @@ pub struct Link<'a> {
     pub office_doc: Option<silo_core::url::OfficeDocType>,
     /// The pattern a rule saved with "Always" has; the heading when `None`.
     pub rule_pattern: Option<&'a str>,
+    /// The saved browser for this link that was not found.
+    pub gone: Option<Missing<'a>>,
+}
+
+/// A saved browser that was not found, and what the link is matched on, so it
+/// can be matched again when the settings change.
+#[derive(Clone, Copy)]
+pub struct Missing<'a> {
+    pub gone: &'a Gone,
+    pub domain: &'a str,
+    pub path: &'a str,
 }
 
 /// Returns the picker window so callers can overlay dialogs on it.
@@ -72,7 +84,7 @@ pub fn show(
     browsers: &[BrowserEntry],
     config: &Config,
 ) -> adw::ApplicationWindow {
-    let Link { url, heading, hint, was_redirected, office_doc, rule_pattern } = *link;
+    let Link { url, heading, hint, was_redirected, office_doc, rule_pattern, gone } = *link;
     load_picker_css();
 
     let url = url.to_string();
@@ -160,12 +172,6 @@ pub fn show(
         .build();
 
     let show_buttons = !rule_pattern_str.is_empty();
-    let tooltip_target = if let Some(ext) = rule_pattern_str.strip_prefix("ext:") {
-        format!(".{ext} files")
-    } else {
-        rule_pattern_str.clone()
-    };
-
     let scrolled = gtk::ScrolledWindow::builder()
         .child(&list_box)
         .vexpand(true)
@@ -176,6 +182,10 @@ pub fn show(
     let content_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
+    let banner = gone.map(|missing| gone_banner(app, missing));
+    if let Some(banner) = &banner {
+        content_box.append(&banner.widget);
+    }
     content_box.append(&domain_box);
     content_box.append(&scrolled);
 
@@ -225,8 +235,8 @@ pub fn show(
         url: url.clone(),
         pattern: rule_pattern_str.clone(),
         show_buttons,
-        tooltip_target,
         waiting,
+        banner,
     });
     fill_rows(&list, &window);
 
@@ -346,6 +356,49 @@ pub fn show(
     window
 }
 
+/// The line that says a saved browser for this link was not found, with a
+/// button to the setting that names it.
+fn gone_banner(app: &adw::Application, missing: Missing) -> Banner {
+    // plain text: a pattern may hold an "&"
+    let widget = adw::Banner::builder().use_markup(false).revealed(true).build();
+    let gone = Rc::new(RefCell::new(missing.gone.clone()));
+    set_line(&widget, missing.gone);
+
+    let app = app.clone();
+    let about = gone.clone();
+    widget.connect_button_clicked(move |_| {
+        let gone = about.borrow().clone();
+        match gone {
+            Gone::Rule { pattern, browser, .. } => {
+                crate::settings::edit_rule(&app, &pattern, &browser)
+            }
+            Gone::Fallback { .. } => {
+                crate::settings::show_rules_page(&app);
+            }
+        }
+    });
+    Banner {
+        widget,
+        gone,
+        domain: missing.domain.to_string(),
+        path: missing.path.to_string(),
+    }
+}
+
+/// Puts the line about `gone` and its button on the banner.
+fn set_line(banner: &adw::Banner, gone: &Gone) {
+    let (Gone::Rule { browser, listed, .. } | Gone::Fallback { browser, listed }) = gone;
+    let installed = listed
+        .then(|| silo_core::desktop::find_by_id(&browser.desktop_file))
+        .flatten()
+        .map(|entry| entry.name);
+    banner.set_title(&silo_core::rule::gone_line(gone, installed.as_deref()));
+    banner.set_button_label(Some(match gone {
+        Gone::Rule { .. } => "Edit rule",
+        Gone::Fallback { .. } => "Open Settings",
+    }));
+}
+
 /// Says the browser did not start, over the picker, which stays open.
 fn show_launch_error(
     window: &adw::ApplicationWindow,
@@ -365,14 +418,31 @@ struct PickerList {
     url: String,
     pattern: String,
     show_buttons: bool,
-    tooltip_target: String,
     /// See the unrealize handler in `show`: shared with the "Always" buttons.
     waiting: Rc<RefCell<Option<(BrowserEntry, String)>>>,
+    banner: Option<Banner>,
+}
+
+/// The line about a saved browser that was not found.
+struct Banner {
+    widget: adw::Banner,
+    /// What the line and its button are about.
+    gone: Rc<RefCell<Gone>>,
+    domain: String,
+    path: String,
 }
 
 impl PickerList {
     fn entry(&self, index: usize) -> Option<BrowserEntry> {
         self.entries.borrow().get(index).cloned()
+    }
+
+    /// What the banner is about, while it is shown.
+    fn gone(&self) -> Option<Gone> {
+        self.banner
+            .as_ref()
+            .filter(|banner| banner.widget.is_revealed())
+            .map(|banner| banner.gone.borrow().clone())
     }
 }
 
@@ -391,6 +461,12 @@ fn open_once(window: &adw::ApplicationWindow, url: &str, entry: &BrowserEntry) {
 /// and "Once" buttons where the link has a rule pattern.
 fn fill_rows(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
     let entries = list.entries.borrow().clone();
+    // "Always" changes the rule the banner is about, where it is about one
+    let gone = list.gone();
+    let always_for = silo_core::rule::links_of(match &gone {
+        Some(Gone::Rule { pattern, .. }) => pattern,
+        _ => &list.pattern,
+    });
     for (i, entry) in entries.iter().enumerate() {
         let shortcut = match i {
             0..=8 => format!("{}", i + 1),
@@ -413,8 +489,8 @@ fn fill_rows(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
                 .css_classes(["picker-btn", "always-btn"])
                 .valign(gtk::Align::Center)
                 .tooltip_text(format!(
-                    "Always open {} in {}",
-                    list.tooltip_target, entry.display_name
+                    "Always open {always_for} in {}",
+                    entry.display_name
                 ))
                 .build();
 
@@ -478,7 +554,7 @@ fn always_open(window: &adw::ApplicationWindow, list: &PickerList, entry: &Brows
     }
     // Save the rule first and say if it could not be: the browser
     // opening takes the picker's focus, and the picker closes with it.
-    if let Err(e) = save_rule(&list.pattern, entry, window) {
+    if let Err(e) = save_rule(list.gone().as_ref(), &list.pattern, entry, window) {
         *list.waiting.borrow_mut() = Some((entry.clone(), list.url.clone()));
         let waiting = list.waiting.clone();
         let win = window.clone();
@@ -559,8 +635,25 @@ fn refresh(list: &Rc<PickerList>, window: &adw::ApplicationWindow) {
     if config::problem().is_some() {
         return;
     }
-    let (_, fresh) = crate::app::load_config_and_browsers();
-    if *list.entries.borrow() == fresh {
+    let (config, detected) = crate::app::load_config_and_detect();
+    // the link is matched again, as the setting may have been changed and
+    // still find no browser, or another may now be the one at fault
+    let mut banner_changed = false;
+    if let Some(banner) = &list.banner {
+        let was = list.gone();
+        match silo_core::rule::destination(&config, &detected, &banner.domain, &banner.path) {
+            Route::Ask(Some(gone)) => {
+                set_line(&banner.widget, &gone);
+                banner.widget.set_revealed(true);
+                *banner.gone.borrow_mut() = gone;
+            }
+            _ => banner.widget.set_revealed(false),
+        }
+        banner_changed = was != list.gone();
+    }
+    // a picker opened with the line keeps something to choose once it is fixed
+    let fresh = silo_core::browser::picker_browsers(detected, &config, list.banner.is_some());
+    if *list.entries.borrow() == fresh && !banner_changed {
         return;
     }
 
@@ -627,6 +720,7 @@ fn save_window_size(window: &adw::ApplicationWindow) {
 }
 
 fn save_rule(
+    gone: Option<&Gone>,
     pattern: &str,
     entry: &BrowserEntry,
     window: &adw::ApplicationWindow,
@@ -639,14 +733,11 @@ fn save_rule(
         height: h,
     });
 
-    let new_rule = Rule {
-        pattern: pattern.to_string(),
-        browser: Some(BrowserRef {
-            desktop_file: entry.desktop_file.clone(),
-            args: entry.profile_args.clone(),
-        }),
+    let browser = BrowserRef {
+        desktop_file: entry.desktop_file.clone(),
+        args: entry.profile_args.clone(),
     };
-    silo_core::rule::put_rule(&mut config.rules, None, new_rule);
+    silo_core::rule::put_choice(&mut config.rules, gone, pattern, browser);
 
     let saved = config::save(&config);
     if let Err(e) = &saved {

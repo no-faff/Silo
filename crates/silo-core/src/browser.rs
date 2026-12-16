@@ -40,6 +40,25 @@ impl BrowserEntry {
     }
 }
 
+/// The browsers the picker lists for a link. `must_show` is set when the
+/// picker has something to say about the link: it then lists hidden browsers
+/// rather than none.
+pub fn picker_browsers(
+    detected: Vec<BrowserEntry>,
+    config: &crate::config::Config,
+    must_show: bool,
+) -> Vec<BrowserEntry> {
+    let shown = with_config(detected.clone(), config);
+    if !shown.is_empty() || !must_show {
+        return shown;
+    }
+    let mut unhidden = config.clone();
+    for o in &mut unhidden.browser_overrides {
+        o.hidden = false;
+    }
+    with_config(detected, &unhidden)
+}
+
 /// What the rule editor offers: the browsers in the picker, plus the rule's
 /// current target if it is not one of them, so that saving cannot drop it.
 /// Returns the list and where the target is in it.
@@ -150,7 +169,7 @@ fn read_local_state(local_state_path: &std::path::Path) -> (Vec<(String, String)
     (profiles, last_used)
 }
 
-fn desktop_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn desktop_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
 
     if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
@@ -577,6 +596,31 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join(name)
+    }
+
+    #[test]
+    fn hidden_browsers_are_listed_when_the_picker_must_show_and_all_are_hidden() {
+        let config = crate::config::Config {
+            browser_overrides: vec![crate::config::BrowserOverride {
+                desktop_file: "a.desktop".to_string(),
+                profile_args: None,
+                display_name: None,
+                hidden: true,
+            }],
+            ..Default::default()
+        };
+        let detected = vec![BrowserEntry {
+            desktop_file: "a.desktop".to_string(),
+            display_name: "A".to_string(),
+            icon: String::new(),
+            profile_args: None,
+            exec: "a".to_string(),
+            old_args: Vec::new(),
+            default_profile: false,
+            partial: false,
+        }];
+        assert!(picker_browsers(detected.clone(), &config, false).is_empty());
+        assert_eq!(picker_browsers(detected, &config, true).len(), 1);
     }
 
     #[test]

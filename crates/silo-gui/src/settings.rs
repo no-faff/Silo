@@ -1,4 +1,5 @@
 use adw::prelude::*;
+use gtk::gio;
 use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config, Rule};
 use std::cell::RefCell;
@@ -24,7 +25,6 @@ fn save_browser_order_swapped(browsers: &[BrowserEntry], a: usize, b: usize) -> 
 #[derive(Clone)]
 struct RulesList {
     window: adw::PreferencesWindow,
-    browsers: Rc<Vec<BrowserEntry>>,
     search: gtk::SearchEntry,
     /// Holds the rows. They are added to a preferences group directly so that
     /// the Settings window's own search finds them.
@@ -42,7 +42,6 @@ struct RuleRow {
 
 /// The heading with the filter box, and the group holding the rules.
 fn build_rules_group(
-    browsers: &[BrowserEntry],
     window: &adw::PreferencesWindow,
 ) -> (adw::PreferencesGroup, RulesList) {
     let rules_group = adw::PreferencesGroup::builder()
@@ -61,7 +60,6 @@ fn build_rules_group(
 
     let rules = RulesList {
         window: window.clone(),
-        browsers: Rc::new(browsers.to_vec()),
         search: search.clone(),
         group: adw::PreferencesGroup::new(),
         rows: Rc::default(),
@@ -266,12 +264,13 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     // Browser list: "Always show picker" + all detected browsers, and the
     // rule's own browser even if it is hidden
     let current = existing.and_then(|r| r.browser.clone());
-    let all_browsers = silo_core::browser::with_names_and_custom(
-        silo_core::browser::discover(),
-        &config::load(),
-    );
+    // looked for now: Settings may have been open since before a browser went
+    let config = config::load();
+    let detected = silo_core::browser::discover();
+    let all_browsers = silo_core::browser::with_names_and_custom(detected.clone(), &config);
+    let shown = silo_core::browser::with_config(detected, &config);
     let (browsers, current_at) =
-        silo_core::browser::rule_choices(&rules.browsers, &all_browsers, current.as_ref());
+        silo_core::browser::rule_choices(&shown, &all_browsers, current.as_ref());
     let browser_names: Vec<String> = std::iter::once("Always show picker".to_string())
         .chain(browsers.iter().map(|b| b.display_name.clone()))
         .collect();
@@ -730,6 +729,69 @@ pub fn edit_custom_browser(app: &adw::Application, name: &str, command: &str, ar
     if let Some(custom) = found {
         show_custom_browser_dialog(&window, Some(custom.clone()));
     }
+}
+
+/// Opens Settings on the Rules page. A window already open is built again, as
+/// its lists of browsers are from when it was built, unless a dialog is up in
+/// it, which is left as it is.
+pub fn show_rules_page(app: &adw::Application) -> adw::PreferencesWindow {
+    if let Some(open) = present_open(app) {
+        if open.visible_dialog().is_some() {
+            open.set_visible_page_name("rules");
+            return open;
+        }
+        open.destroy();
+    }
+    let (config, browsers) = crate::app::load_config_and_browsers();
+    show_on_page(app, &config, &browsers, Some("rules"))
+}
+
+/// Opens Settings on the Rules page with the edit dialog for the rule saved
+/// with this `pattern` and `browser`. If no rule is saved exactly so any more,
+/// only the page opens.
+pub fn edit_rule(app: &adw::Application, pattern: &str, browser: &BrowserRef) {
+    let window = show_rules_page(app);
+    let rule = (pattern.to_string(), browser.desktop_file.clone(), browser.args.clone());
+    // the window has the action from the moment it is built
+    if let Err(e) = window.activate_action(EDIT_RULE, Some(&rule.to_variant())) {
+        eprintln!("silo: {e}");
+    }
+}
+
+const EDIT_RULE: &str = "rules.edit";
+
+/// Lets `edit_rule` reach the Rules page of the window.
+fn add_edit_rule_action(window: &adw::PreferencesWindow, rules: &RulesList) {
+    let edit = gio::SimpleAction::new(
+        "edit",
+        Some(gtk::glib::VariantTy::new("(ssms)").expect("a valid type string")),
+    );
+    let rules = rules.clone();
+    edit.connect_activate(move |_, wanted| {
+        let Some((pattern, desktop_file, args)) =
+            wanted.and_then(|v| v.get::<(String, String, Option<String>)>())
+        else {
+            return;
+        };
+        // a dialog already up is left as it is: a second copy of a rule's
+        // dialog would save what the first has since changed
+        if rules.window.visible_dialog().is_some() {
+            return;
+        }
+        let wanted = BrowserRef { desktop_file, args };
+        let config = config::load();
+        let found = config
+            .rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.pattern == pattern && r.browser.as_ref() == Some(&wanted));
+        if let Some((at, rule)) = found {
+            show_add_rule_dialog(&rules, Some((at, rule)));
+        }
+    });
+    let group = gio::SimpleActionGroup::new();
+    group.add_action(&edit);
+    window.insert_action_group("rules", Some(&group));
 }
 
 /// Brings the open Settings window forward, if there is one.
@@ -1221,8 +1283,9 @@ pub fn show_on_page(
     rules_page.add(&unmatched_group);
 
     // Link rules
-    let (rules_group, rules_list) = build_rules_group(browsers, &window);
+    let (rules_group, rules_list) = build_rules_group(&window);
     let refresh_list = rules_list.clone();
+    add_edit_rule_action(&window, &rules_list);
     rules_page.add(&rules_group);
     rules_page.add(&rules_list.group);
 

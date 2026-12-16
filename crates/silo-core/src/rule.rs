@@ -154,40 +154,126 @@ pub fn find_stale_rules<'a>(rules: &'a [Rule], browsers: &[BrowserEntry]) -> Vec
         .collect()
 }
 
-/// Where a link goes without asking: the browser of the rule it matches, or
-/// the fallback. `detected` is every browser found, hidden ones included, as
-/// hiding one only takes it out of the picker.
+/// Where a link goes.
+#[derive(Debug)]
+pub enum Route {
+    /// The browser of the rule it matches, or the fallback.
+    Open(BrowserEntry),
+    /// The picker, naming the saved browser that was not found, if one was not.
+    Ask(Option<Gone>),
+}
+
+/// A saved setting whose browser was not found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gone {
+    Rule { pattern: String, browser: BrowserRef, listed: bool },
+    /// `listed`, here and above: the browser is found, so only the profile
+    /// the setting names is missing.
+    Fallback { browser: BrowserRef, listed: bool },
+}
+
+/// The links a pattern takes, as the picker names them.
+pub fn links_of(pattern: &str) -> String {
+    if let Some(ext) = pattern.strip_prefix("ext:") {
+        format!(".{ext} files")
+    } else if let Some(text) = pattern.strip_prefix(CONTAINS) {
+        format!("links containing {text}")
+    } else {
+        pattern.to_string()
+    }
+}
+
+/// The line the picker shows for a browser that was not found. `installed` is
+/// the name of the browser's desktop file, given when the browser is found and
+/// only its profile is missing.
+pub fn gone_line(gone: &Gone, installed: Option<&str>) -> String {
+    let (setting, browser) = match gone {
+        Gone::Rule { pattern, browser, .. } => {
+            (format!("Your rule for {} opens", links_of(pattern)), browser)
+        }
+        Gone::Fallback { browser, .. } => ("Links that no rule matches go to".to_string(), browser),
+    };
+    let custom = browser.desktop_file.strip_prefix("custom:");
+    match installed.filter(|_| custom.is_none()) {
+        Some(name) => {
+            let vowel = name.starts_with(['A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u']);
+            let article = if vowel { "an" } else { "a" };
+            format!("{setting} {article} {name} profile that Silo can't find.")
+        }
+        None => {
+            let id = &browser.desktop_file;
+            let name = custom.unwrap_or_else(|| id.strip_suffix(".desktop").unwrap_or(id));
+            format!("{setting} a browser that Silo can't find: {name}.")
+        }
+    }
+}
+
+/// The browser a saved reference opens, if it is found.
+fn find_saved(all: &[BrowserEntry], wanted: &BrowserRef) -> Option<BrowserEntry> {
+    all.iter()
+        .find(|b| b.answers_to(&wanted.desktop_file, wanted.args.as_deref()))
+        .cloned()
+        .or_else(|| unlisted_profile(all, wanted))
+}
+
+/// Where a link goes: without asking, or through the picker. `detected` is
+/// every browser found, hidden ones included, as hiding one only takes it out
+/// of the picker. A rule whose browser is not found asks, and leaves the
+/// fallback alone: the person chose a browser for those links.
 pub fn destination(
     config: &Config,
     detected: &[BrowserEntry],
     domain: &str,
     path: &str,
-) -> Option<BrowserEntry> {
+) -> Route {
     let all = crate::browser::with_names_and_custom(detected.to_vec(), config);
-    let find = |wanted: &BrowserRef| {
-        all.iter()
-            .find(|b| b.answers_to(&wanted.desktop_file, wanted.args.as_deref()))
-            .cloned()
-            .or_else(|| unlisted_profile(&all, wanted))
-    };
 
     // suspended means the picker for everything, the fallback included
     if config.rules_suspended {
-        return None;
+        return Route::Ask(None);
     }
+
+    let listed = |wanted: &BrowserRef| all.iter().any(|b| b.desktop_file == wanted.desktop_file);
 
     if let Some(rule) = find_matching_rule(&config.rules, domain, path) {
         // a rule with no browser asks for the picker
-        let browser = rule.browser.as_ref()?;
-        if let Some(entry) = find(browser) {
-            return Some(entry);
-        }
+        let Some(browser) = rule.browser.as_ref() else {
+            return Route::Ask(None);
+        };
+        return match find_saved(&all, browser) {
+            Some(entry) => Route::Open(entry),
+            None => Route::Ask(Some(Gone::Rule {
+                pattern: rule.pattern.clone(),
+                browser: browser.clone(),
+                listed: listed(browser),
+            })),
+        };
     }
 
-    if config.always_ask {
-        return None;
+    match config.fallback_browser.as_ref().filter(|_| !config.always_ask) {
+        None => Route::Ask(None),
+        Some(browser) => match find_saved(&all, browser) {
+            Some(entry) => Route::Open(entry),
+            None => Route::Ask(Some(Gone::Fallback { browser: browser.clone(), listed: listed(browser) })),
+        },
     }
-    config.fallback_browser.as_ref().and_then(find)
+}
+
+/// Saves the "Always" choice of `browser` for a link. Where the picker was
+/// shown because a rule's browser was not found, that rule takes the choice,
+/// keeping its pattern and place, as a rule for `pattern` could sit behind it
+/// and never be reached. Otherwise a rule for `pattern` is saved.
+pub fn put_choice(rules: &mut Vec<Rule>, gone: Option<&Gone>, pattern: &str, browser: BrowserRef) {
+    let broken = match gone {
+        Some(Gone::Rule { pattern, browser, .. }) => rules
+            .iter()
+            .position(|r| &r.pattern == pattern && r.browser.as_ref() == Some(browser)),
+        _ => None,
+    };
+    match broken {
+        Some(at) => rules[at].browser = Some(browser),
+        None => put_rule(rules, None, Rule { pattern: pattern.to_string(), browser: Some(browser) }),
+    }
 }
 
 /// The profile a saved reference names, when its browser's profiles could not
@@ -759,7 +845,7 @@ mod tests {
 
     fn goes_to(config: &Config, domain: &str) -> Option<String> {
         let detected = [found("a"), found("b"), found("c")];
-        destination(config, &detected, domain, "/").map(|e| e.display_name)
+        opened(destination(config, &detected, domain, "/"))
     }
 
     #[test]
@@ -835,7 +921,9 @@ mod tests {
         let folder = folder.to_string_lossy().to_string();
         let (config, detected) = profile_not_listed(&folder);
 
-        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
+        let Route::Open(entry) = destination(&config, &detected, "ruled.example", "/") else {
+            panic!("not opened")
+        };
 
         assert_eq!(entry.profile_args, Some(format!("--profile {folder}")));
         assert_eq!(entry.exec, "firefox %u");
@@ -857,9 +945,10 @@ mod tests {
     fn a_profile_folder_that_is_not_there_is_not_opened() {
         let (config, detected) = profile_not_listed("/nowhere/grouped");
 
-        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
-
-        assert_eq!(entry.profile_args, Some("--profile /f/listed".to_string()));
+        assert_eq!(
+            asks(destination(&config, &detected, "ruled.example", "/")),
+            Some(gone_rule("ruled.example", target("--profile /nowhere/grouped")))
+        );
     }
 
     #[test]
@@ -867,24 +956,168 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let folder = dir.path().join("deleted-in-the-manager");
         std::fs::create_dir(&folder).unwrap();
-        let (config, mut detected) = profile_not_listed(&folder.to_string_lossy());
+        let folder = folder.to_string_lossy().to_string();
+        let (config, mut detected) = profile_not_listed(&folder);
         detected[0].partial = false;
 
-        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
+        assert_eq!(
+            asks(destination(&config, &detected, "ruled.example", "/")),
+            Some(gone_rule("ruled.example", target(&format!("--profile {folder}"))))
+        );
+    }
 
-        assert_eq!(entry.profile_args, Some("--profile /f/listed".to_string()));
+    fn opened(route: Route) -> Option<String> {
+        match route {
+            Route::Open(entry) => Some(entry.display_name),
+            Route::Ask(_) => None,
+        }
+    }
+
+    fn asks(route: Route) -> Option<Gone> {
+        match route {
+            Route::Ask(gone) => gone,
+            Route::Open(entry) => panic!("opened {}", entry.display_name),
+        }
+    }
+
+    fn gone_rule(pattern: &str, browser: BrowserRef) -> Gone {
+        Gone::Rule { pattern: pattern.to_string(), browser, listed: true }
+    }
+
+    fn route(config: &Config, domain: &str) -> Route {
+        destination(config, &[found("a"), found("b"), found("c")], domain, "/")
     }
 
     #[test]
-    fn a_rule_whose_browser_is_gone_leaves_the_fallback() {
+    fn a_rule_whose_browser_is_gone_asks_and_names_the_rule() {
         let mut config = hiding_a_and_b();
         config.rules[0].browser = Some(target("gone"));
-        assert_eq!(goes_to(&config, "ruled.example"), Some("b".to_string()));
+        let expected = Some(gone_rule("ruled.example", target("gone")));
+        assert_eq!(asks(route(&config, "ruled.example")), expected);
         config.fallback_browser = None;
-        assert_eq!(goes_to(&config, "ruled.example"), None);
+        assert_eq!(asks(route(&config, "ruled.example")), expected);
+        config.always_ask = true;
+        assert_eq!(asks(route(&config, "ruled.example")), expected);
+    }
+
+    #[test]
+    fn a_missing_profile_of_a_browser_that_is_found_is_told_apart_from_a_missing_browser() {
+        let listed = |args: &str, desktop_file: &str| {
+            let browser = BrowserRef { desktop_file: desktop_file.to_string(), args: Some(args.to_string()) };
+            let config = Config { fallback_browser: Some(browser), ..Config::default() };
+            match asks(route(&config, "x.org")) {
+                Some(Gone::Fallback { listed, .. }) => listed,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(listed("-P missing", "firefox.desktop"));
+        assert!(!listed("-P missing", "other.desktop"));
+    }
+
+    #[test]
+    fn a_fallback_whose_browser_is_gone_asks_and_names_it() {
+        let mut config = hiding_a_and_b();
+        config.fallback_browser = Some(target("gone"));
+        assert_eq!(
+            asks(route(&config, "other.example")),
+            Some(Gone::Fallback { browser: target("gone"), listed: true })
+        );
+    }
+
+    #[test]
+    fn asking_for_the_picker_names_no_browser() {
+        let mut config = hiding_a_and_b();
+        config.fallback_browser = Some(target("gone"));
+        config.rules[0].browser = None;
+        assert_eq!(asks(route(&config, "ruled.example")), None);
+        config.always_ask = true;
+        assert_eq!(asks(route(&config, "other.example")), None);
+        config.always_ask = false;
+        config.rules_suspended = true;
+        config.rules[0].browser = Some(target("gone"));
+        assert_eq!(asks(route(&config, "ruled.example")), None);
+        assert_eq!(asks(route(&config, "other.example")), None);
+    }
+
+    #[test]
+    fn the_line_names_the_rule_and_the_browser() {
+        let firefox = |args: &str| BrowserRef {
+            desktop_file: "org.mozilla.firefox.desktop".to_string(),
+            args: Some(args.to_string()),
+        };
+        let gone = BrowserRef { desktop_file: "gone-browser.desktop".to_string(), args: None };
+        let custom = BrowserRef { desktop_file: "custom:Work".to_string(), args: None };
+        let line = |pattern: &str, browser: &BrowserRef, installed| {
+            gone_line(&gone_rule(pattern, browser.clone()), installed)
+        };
+        assert_eq!(
+            line("example.org", &firefox("--profile /x"), Some("Firefox")),
+            "Your rule for example.org opens a Firefox profile that Silo can't find."
+        );
+        assert_eq!(
+            line("ext:pdf", &gone, None),
+            "Your rule for .pdf files opens a browser that Silo can't find: gone-browser."
+        );
+        assert_eq!(
+            line("contains:foo", &gone, None),
+            "Your rule for links containing foo opens a browser that Silo can't find: gone-browser."
+        );
+        assert_eq!(
+            line("example.org", &custom, None),
+            "Your rule for example.org opens a browser that Silo can't find: Work."
+        );
+        assert_eq!(
+            gone_line(&Gone::Fallback { browser: firefox("--profile /x"), listed: true }, Some("Firefox")),
+            "Links that no rule matches go to a Firefox profile that Silo can't find."
+        );
+        let opera = |name| line("a.com", &firefox("--profile /x"), Some(name));
+        assert_eq!(opera("Opera"), "Your rule for a.com opens an Opera profile that Silo can't find.");
+        assert_eq!(
+            gone_line(&Gone::Fallback { browser: firefox("--profile /x"), listed: true }, Some("Ungoogled Chromium")),
+            "Links that no rule matches go to an Ungoogled Chromium profile that Silo can't find."
+        );
+        assert_eq!(
+            gone_line(&Gone::Fallback { browser: gone, listed: false }, None),
+            "Links that no rule matches go to a browser that Silo can't find: gone-browser."
+        );
     }
 
     // -- saving a rule --
+
+    #[test]
+    fn a_choice_for_a_rule_whose_browser_is_gone_takes_that_rule() {
+        for broken in ["github.com/gist", "contains:gist"] {
+            let mut config = Config {
+                rules: vec![
+                    rule("a.com"),
+                    Rule { pattern: broken.to_string(), browser: Some(target("gone")) },
+                    rule("c.com"),
+                ],
+                ..Config::default()
+            };
+            let gone = asks(destination(&config, &[found("b")], "github.com", "/gist/abc"));
+
+            put_choice(&mut config.rules, gone.as_ref(), "github.com", target("b"));
+
+            assert_eq!(patterns(&config.rules), ["a.com", broken, "c.com"]);
+            let next = destination(&config, &[found("b")], "github.com", "/gist/abc");
+            assert_eq!(opened(next), Some("b".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_choice_with_no_broken_rule_saves_a_rule_for_the_link() {
+        let mut rules = vec![rule("a.com")];
+        let fallback = Gone::Fallback { browser: target("gone"), listed: true };
+
+        put_choice(&mut rules, Some(&fallback), "b.com", target("b"));
+        put_choice(&mut rules, None, "c.com", target("b"));
+        // a rule changed since the picker opened is left as it now is
+        let stale = gone_rule("a.com", target("gone"));
+        put_choice(&mut rules, Some(&stale), "d.com", target("b"));
+
+        assert_eq!(patterns(&rules), ["a.com", "b.com", "c.com", "d.com"]);
+    }
 
     fn patterns(rules: &[Rule]) -> Vec<&str> {
         rules.iter().map(|r| r.pattern.as_str()).collect()
@@ -1087,7 +1320,9 @@ mod tests {
             }],
             ..Config::default()
         };
-        let opened = destination(&config, &[], "work.test", "/").unwrap();
+        let Route::Open(opened) = destination(&config, &[], "work.test", "/") else {
+            panic!("not opened")
+        };
         assert_eq!(opened.display_name, "Work");
     }
 
@@ -1365,7 +1600,7 @@ mod tests {
 
     fn goes_to_path(config: &Config, domain: &str, path: &str) -> Option<String> {
         let detected = [found("a"), found("b"), found("c")];
-        destination(config, &detected, domain, path).map(|e| e.display_name)
+        opened(destination(config, &detected, domain, path))
     }
 
     #[test]
@@ -1383,9 +1618,9 @@ mod tests {
     }
 
     #[test]
-    fn a_contains_rule_whose_browser_is_gone_is_stale_and_leaves_the_fallback() {
+    fn a_contains_rule_whose_browser_is_gone_is_stale_and_asks() {
         let config = contains_config("contains:foo", Some(target("gone")));
-        assert_eq!(goes_to_path(&config, "x.org", "/foo"), Some("b".to_string()));
+        assert_eq!(goes_to_path(&config, "x.org", "/foo"), None);
         let detected = [found("a"), found("b")];
         assert_eq!(find_stale_rules(&config.rules, &detected).len(), 1);
     }

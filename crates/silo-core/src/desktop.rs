@@ -93,24 +93,14 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
     })
 }
 
-/// Finds a .desktop file by its ID (e.g. "org.mozilla.firefox.desktop")
-/// by searching the standard applications directories.
+/// Finds a .desktop file by its ID (e.g. "org.mozilla.firefox.desktop"), in
+/// the user's own applications directory or any that browsers are looked for in.
 pub fn find_by_id(id: &str) -> Option<DesktopEntry> {
-    let search_dirs = [
-        dirs::data_dir().map(|d| d.join("applications")),
-        Some(std::path::PathBuf::from("/usr/share/applications")),
-        Some(std::path::PathBuf::from("/usr/local/share/applications")),
-        dirs::home_dir().map(|d| d.join(".local/share/flatpak/exports/share/applications")),
-        Some(std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications")),
-    ];
-
-    for dir in search_dirs.into_iter().flatten() {
-        let path = dir.join(id);
-        if let Some(entry) = parse(&path) {
-            return Some(entry);
-        }
-    }
-    None
+    dirs::data_dir()
+        .map(|d| d.join("applications"))
+        .into_iter()
+        .chain(crate::browser::desktop_dirs())
+        .find_map(|dir| parse(&dir.join(id)))
 }
 
 #[cfg(test)]

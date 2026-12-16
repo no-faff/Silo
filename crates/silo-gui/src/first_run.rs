@@ -44,6 +44,7 @@ pub fn show(app: &adw::Application, url: Option<String>) {
                 was_redirected: processed.was_redirected,
                 office_doc: processed.office_doc,
                 rule_pattern: rule_pattern.as_deref(),
+                gone: None,
             };
             crate::picker::show(app, &link, &browsers, &default_config);
         }

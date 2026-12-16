@@ -2,6 +2,7 @@ use adw::prelude::*;
 use gtk::gio;
 use silo_core::browser::BrowserEntry;
 use silo_core::config::Config;
+use silo_core::rule::Route;
 
 pub const APP_ID: &str = "com.nofaff.Silo";
 
@@ -66,7 +67,7 @@ fn on_command_line(
 
 /// The config and every browser found, with settings saved by an earlier
 /// version brought up to date.
-fn load_config_and_detect() -> (Config, Vec<BrowserEntry>) {
+pub(crate) fn load_config_and_detect() -> (Config, Vec<BrowserEntry>) {
     silo_core::migrate::load_and_detect(
         &silo_core::config::config_path(),
         silo_core::browser::discover,
@@ -130,24 +131,27 @@ fn handle_url(app: &adw::Application, url: &str) {
     };
 
     // A rule or the fallback opens its browser even if the picker hides it
-    if let Some(entry) =
-        silo_core::rule::destination(&config, &detected, &rule_domain, &processed.path)
+    let gone = match silo_core::rule::destination(&config, &detected, &rule_domain, &processed.path)
     {
-        if let Err(e) = silo_core::launcher::launch(&entry, launch_url) {
-            eprintln!("silo: {e}");
-            show_launch_failure(app, &entry, &e);
+        Route::Open(entry) => {
+            if let Err(e) = silo_core::launcher::launch(&entry, launch_url) {
+                eprintln!("silo: {e}");
+                show_launch_failure(app, &entry, &e);
+            }
+            return;
         }
-        return;
-    }
+        Route::Ask(gone) => gone,
+    };
 
-    let browsers = silo_core::browser::with_config(detected, &config);
+    let browsers = silo_core::browser::picker_browsers(detected, &config, gone.is_some());
 
     if browsers.is_empty() {
         show_error_dialog(app, "No browsers found", "Install a browser and try again.");
         return;
     }
 
-    if browsers.len() == 1 {
+    // with a saved browser gone, the picker is shown to say so
+    if browsers.len() == 1 && gone.is_none() {
         if let Err(e) = silo_core::launcher::launch(&browsers[0], launch_url) {
             eprintln!("silo: {e}");
             show_launch_failure(app, &browsers[0], &e);
@@ -162,6 +166,11 @@ fn handle_url(app: &adw::Application, url: &str) {
         was_redirected: processed.was_redirected,
         office_doc: processed.office_doc,
         rule_pattern: rule_pattern.as_deref(),
+        gone: gone.as_ref().map(|gone| crate::picker::Missing {
+            gone,
+            domain: &rule_domain,
+            path: &processed.path,
+        }),
     };
     crate::picker::show(app, &link, &browsers, &config);
 }
