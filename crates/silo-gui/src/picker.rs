@@ -8,13 +8,70 @@ use std::rc::Rc;
 
 static CSS_INIT: std::sync::Once = std::sync::Once::new();
 
-/// Hyprland and Sway give focus to whatever window is under the mouse, so
-/// losing focus there does not mean the picker was left behind. Each sets its
-/// own variable in the session it runs.
-fn focus_follows_mouse(var: impl Fn(&str) -> Option<OsString>) -> bool {
-    ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"]
+/// Some desktops give focus to whatever window is under the mouse: Hyprland
+/// and Sway always, GNOME and KDE when the person turns it on. There, losing
+/// focus does not mean the picker was left behind. Hyprland and Sway each set
+/// their own variable in the session they run, and GNOME and KDE are named in
+/// `XDG_CURRENT_DESKTOP`. Each desktop's setting is read only where it is the
+/// one running.
+fn focus_follows_mouse(
+    var: impl Fn(&str) -> Option<OsString>,
+    gnome_focus_mode: impl Fn() -> Option<String>,
+    kwinrc: impl Fn() -> Vec<String>,
+) -> bool {
+    let tiling = ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"]
         .iter()
-        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()));
+    let current = var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let current = current.to_string_lossy();
+    let desktop_is = |name: &str| current.split(':').any(|part| part == name);
+    tiling
+        || desktop_is("GNOME")
+            && gnome_focus_mode().is_some_and(|mode| mode == "sloppy" || mode == "mouse")
+        || desktop_is("KDE") && kwin_follows_mouse(&kwinrc())
+}
+
+/// Whether KWin's focus policy is one that follows the mouse. `files` are the
+/// `kwinrc` files in the order KConfig reads them, and the first that sets the
+/// policy counts. It is saved by name, and KConfig reads its number as well.
+fn kwin_follows_mouse(files: &[String]) -> bool {
+    let policy = files.iter().find_map(|file| {
+        let mut windows = false;
+        file.lines().map(str::trim).find_map(|line| {
+            if line.starts_with('[') {
+                windows = line == "[Windows]";
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            (windows && key.trim() == "FocusPolicy").then(|| value.trim().to_lowercase())
+        })
+    });
+    // Plasma 5 has the last choice as well
+    matches!(
+        policy.as_deref(),
+        Some("focusfollowsmouse" | "focusundermouse" | "focusstrictlyundermouse" | "1" | "2" | "3")
+    )
+}
+
+/// GNOME's focus setting, or None where its schema is not installed.
+fn gnome_focus_mode() -> Option<String> {
+    // asking for settings of a schema that is missing ends the program, so it
+    // is looked up first
+    let schema = gtk::gio::SettingsSchemaSource::default()?
+        .lookup("org.gnome.desktop.wm.preferences", true)?;
+    let settings =
+        gtk::gio::Settings::new_full(&schema, None::<&gtk::gio::SettingsBackend>, None);
+    Some(settings.string("focus-mode").to_string())
+}
+
+/// The `kwinrc` files there are, the person's own first.
+fn kwinrc_files() -> Vec<String> {
+    let system = std::env::var("XDG_CONFIG_DIRS").ok().filter(|dirs| !dirs.is_empty());
+    let system = system.as_deref().unwrap_or("/etc/xdg").split(':');
+    std::iter::once(gtk::glib::user_config_dir())
+        .chain(system.filter(|dir| dir.starts_with('/')).map(std::path::PathBuf::from))
+        .filter_map(|dir| std::fs::read_to_string(dir.join("kwinrc")).ok())
+        .collect()
 }
 
 fn load_picker_css() {
@@ -319,7 +376,7 @@ pub fn show(
     // toplevel keeps FOCUSED, so is-active would close the picker the
     // moment its edge is grabbed. Not done where focus follows the mouse: the
     // picker would close as soon as the pointer left it.
-    if !focus_follows_mouse(|name| std::env::var_os(name))
+    if !focus_follows_mouse(|name| std::env::var_os(name), gnome_focus_mode, kwinrc_files)
         && let Some(toplevel) = window
             .surface()
             .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
@@ -759,20 +816,68 @@ mod tests {
         }
     }
 
+    /// Whether focus follows the mouse with these variables, GNOME setting and
+    /// `kwinrc` files.
+    fn follows(vars: &'static [(&'static str, &'static str)], gnome: Option<&str>, kwinrc: &[&str]) -> bool {
+        let gnome = gnome.map(String::from);
+        let kwinrc: Vec<String> = kwinrc.iter().map(|f| f.to_string()).collect();
+        focus_follows_mouse(env(vars), || gnome.clone(), || kwinrc.clone())
+    }
+
+    const GNOME: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "GNOME")];
+    const UBUNTU: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")];
+    const KDE: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "KDE")];
+
+    fn windows(policy: &str) -> String {
+        format!("[Windows]\nFocusPolicy={policy}\n")
+    }
+
     #[test]
     fn hyprland_and_sway_move_focus_with_the_mouse() {
-        let hyprland = [("HYPRLAND_INSTANCE_SIGNATURE", "abc_1")];
-        assert!(focus_follows_mouse(env(&hyprland)));
-        let sway = [("SWAYSOCK", "/run/user/1000/sway-ipc.sock")];
-        assert!(focus_follows_mouse(env(&sway)));
+        assert!(follows(&[("HYPRLAND_INSTANCE_SIGNATURE", "abc_1")], None, &[]));
+        assert!(follows(&[("SWAYSOCK", "/run/user/1000/sway-ipc.sock")], None, &[]));
+    }
+
+    #[test]
+    fn gnome_with_focus_following_the_mouse() {
+        for mode in ["sloppy", "mouse"] {
+            assert!(follows(GNOME, Some(mode), &[]), "{mode}");
+            assert!(follows(UBUNTU, Some(mode), &[]), "{mode}");
+        }
+        assert!(!follows(GNOME, Some("click"), &[]));
+        assert!(!follows(GNOME, None, &[]));
+    }
+
+    #[test]
+    fn kde_with_focus_following_the_mouse() {
+        for policy in ["FocusFollowsMouse", "FocusUnderMouse", "focusundermouse", "1", "2", "FocusStrictlyUnderMouse", "3"] {
+            assert!(follows(KDE, None, &[&windows(policy)]), "{policy}");
+        }
+        for policy in ["ClickToFocus", "0"] {
+            assert!(!follows(KDE, None, &[&windows(policy)]), "{policy}");
+        }
+        assert!(!follows(KDE, None, &["[Windows]\n"]));
+        assert!(!follows(KDE, None, &["[Desktops]\nFocusPolicy=FocusFollowsMouse\n"]));
+    }
+
+    #[test]
+    fn the_persons_kwinrc_counts_over_the_systems() {
+        let (own, system) = (windows("ClickToFocus"), windows("FocusFollowsMouse"));
+        assert!(!follows(KDE, None, &[&own, &system]));
+        assert!(follows(KDE, None, &["[Windows]\n", &system]));
+    }
+
+    #[test]
+    fn one_desktops_setting_is_not_read_on_another() {
+        assert!(!follows(KDE, Some("sloppy"), &[]));
+        assert!(!follows(GNOME, None, &[&windows("FocusFollowsMouse")]));
     }
 
     #[test]
     fn other_desktops_do_not() {
-        let gnome = [("XDG_CURRENT_DESKTOP", "GNOME")];
-        assert!(!focus_follows_mouse(env(&gnome)));
-        let empty = [("HYPRLAND_INSTANCE_SIGNATURE", ""), ("SWAYSOCK", "")];
-        assert!(!focus_follows_mouse(env(&empty)));
+        let kwinrc = windows("FocusFollowsMouse");
+        assert!(!follows(&[("XDG_CURRENT_DESKTOP", "XFCE")], Some("sloppy"), &[&kwinrc]));
+        assert!(!follows(&[("HYPRLAND_INSTANCE_SIGNATURE", ""), ("SWAYSOCK", "")], None, &[]));
     }
 
     fn listed(desktop_file: &str, profile_args: Option<&str>, exec: &str) -> BrowserEntry {
