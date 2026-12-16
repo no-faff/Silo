@@ -138,11 +138,18 @@ pub fn profile_root(desktop_id: &str, install: &Install, places: &Places) -> Opt
             let config_home = home.join("config");
             (home, config_home, false)
         }
-        // the Firefox snap sets MOZ_LEGACY_HOME itself
-        Install::Snap(name) => {
+        // Mozilla's snap, named firefox, sets HOME to its common folder and
+        // MOZ_LEGACY_HOME itself. A second copy of a snap is named name_key
+        Install::Snap(name) if name.split('_').next() == Some("firefox") => {
             let home = places.home.join("snap").join(name).join("common");
             let config_home = home.join(".config");
             (home, config_home, true)
+        }
+        // any other snap has the HOME snapd gives it
+        Install::Snap(name) => {
+            let home = places.home.join("snap").join(name).join("current");
+            let config_home = home.join(".config");
+            (home, config_home, false)
         }
     };
 
@@ -844,5 +851,46 @@ Locked=1
             found[0].dir,
             home.path().join("snap/firefox/common/.mozilla/firefox/a.a")
         );
+    }
+
+    #[test]
+    fn a_third_partys_snap_uses_the_home_snapd_gives_it() {
+        let home = Home::new();
+        home.write(
+            "snap/floorp/current/.floorp/profiles.ini",
+            "[Profile0]\nName=a\nPath=a.a\nIsRelative=1\n",
+        );
+
+        let found = detect("floorp_floorp.desktop", "/snap/bin/floorp %u", &home.places());
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].dir, home.path().join("snap/floorp/current/.floorp/a.a"));
+    }
+
+    #[test]
+    fn a_third_partys_snap_has_nothing_in_common() {
+        let home = Home::new();
+        home.write(
+            "snap/floorp/common/.floorp/profiles.ini",
+            "[Profile0]\nName=a\nPath=a.a\nIsRelative=1\n",
+        );
+
+        let found = detect("floorp_floorp.desktop", "/snap/bin/floorp %u", &home.places());
+
+        assert!(found.is_empty(), "{}", found[0].dir.display());
+    }
+
+    #[test]
+    fn a_second_copy_of_mozillas_snap_uses_its_own_common_folder() {
+        let home = Home::new();
+        home.write(
+            "snap/firefox_work/common/.mozilla/firefox/profiles.ini",
+            "[Profile0]\nName=a\nPath=a.a\nIsRelative=1\n",
+        );
+
+        let found = detect("firefox_work_firefox.desktop", "/snap/bin/firefox_work %u", &home.places());
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].dir, home.path().join("snap/firefox_work/common/.mozilla/firefox/a.a"));
     }
 }
