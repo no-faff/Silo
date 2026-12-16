@@ -366,34 +366,93 @@ fn folder_named_after(
 
 /// Scans .desktop file dirs and expands profiles for known browser families.
 pub fn discover() -> Vec<BrowserEntry> {
-    let mut entries = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
     let home = dirs::home_dir().unwrap_or_default();
     let config_home = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+    let listing = listing_dirs(
+        dirs::data_dir(),
+        std::env::var("XDG_DATA_DIRS").ok(),
+        dirs::home_dir(),
+    );
+    discover_in(&desktop_dirs(), &listing, &config_home, &home)
+}
 
-    for dir in desktop_dirs() {
-        let read_dir = match std::fs::read_dir(&dir) {
-            Ok(d) => d,
-            Err(_) => continue,
+/// `precedence` is the folders in the order their files count, `listing` the
+/// same ones in the order their browsers are listed.
+fn discover_in(
+    precedence: &[std::path::PathBuf],
+    listing: &[std::path::PathBuf],
+    config_home: &std::path::Path,
+    home: &std::path::Path,
+) -> Vec<BrowserEntry> {
+    // the file of each name that counts
+    let mut winners = std::collections::HashMap::new();
+    for dir in precedence {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
         };
-
         for entry in read_dir.flatten() {
             let path = entry.path();
             // a file that can be read replaces any of its name further on,
             // one that hides the browser included
             if path.extension().is_some_and(|e| e == "desktop")
                 && std::fs::read_to_string(&path).is_ok()
-                && seen_ids.insert(entry.file_name())
-                && let Some(de) = desktop::parse(&path)
-                && de.is_browser()
-                && de.id != "com.nofaff.Silo.desktop"
             {
-                expand_entry(&de, &config_home, &home, &mut entries);
+                winners.entry(entry.file_name()).or_insert(path);
+            }
+        }
+    }
+
+    let browser = |path: &std::path::Path| {
+        desktop::parse(path)
+            .filter(|de| de.is_browser() && de.id != "com.nofaff.Silo.desktop")
+    };
+    let mut entries = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for dir in listing {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        // a name takes its place from the first folder that holds a browser
+        // of it, whichever file it is read from
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if !seen_ids.contains(&name)
+                && browser(&entry.path()).is_some()
+                && let Some(de) = winners.get(&name).and_then(|path| browser(path))
+            {
+                seen_ids.insert(name);
+                expand_entry(&de, config_home, home, &mut entries);
             }
         }
     }
 
     entries
+}
+
+/// The folders in the order browsers are listed, which is the order of their
+/// number keys in the picker until the person has put them in one of their
+/// own. It is not the order in which files of one name count.
+fn listing_dirs(
+    data_home: Option<std::path::PathBuf>,
+    xdg_dirs: Option<String>,
+    home: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = match xdg_dirs {
+        Some(xdg_dirs) => xdg_dirs
+            .split(':')
+            .map(|dir| std::path::Path::new(dir).join("applications"))
+            .collect(),
+        None => vec!["/usr/share/applications".into(), "/usr/local/share/applications".into()],
+    };
+    if let Some(data_home) = data_home {
+        dirs.push(data_home.join("applications"));
+    }
+    dirs.push("/var/lib/flatpak/exports/share/applications".into());
+    if let Some(home) = home {
+        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
+    }
+    dirs.push("/var/lib/snapd/desktop/applications".into());
+    dirs
 }
 
 /// Builds a list of candidate paths for a Chromium `Local State` file. A
@@ -624,6 +683,49 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join(name)
+    }
+
+    #[test]
+    fn both_folder_orders_hold_the_same_folders() {
+        for xdg in [None, Some("/x:/y".to_string())] {
+            let dirs = |order: fn(_, _, _) -> Vec<std::path::PathBuf>| {
+                let mut dirs = order(Some("/h/share".into()), xdg.clone(), Some("/h".into()));
+                dirs.sort();
+                dirs
+            };
+            assert_eq!(dirs(listing_dirs), dirs(ordered_desktop_dirs));
+        }
+    }
+
+    #[test]
+    fn a_persons_own_desktop_files_do_not_move_browsers_up_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let folder = root.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let (own, first, second) = (folder("own"), folder("first"), folder("second"));
+        let browser = |folder: &std::path::Path, id: &str, name: &str| {
+            std::fs::write(
+                folder.join(id),
+                format!("[Desktop Entry]\nName={name}\nExec=/bin/sh %u\nMimeType=x-scheme-handler/http;\n"),
+            )
+            .unwrap();
+        };
+        browser(&first, "a.desktop", "A");
+        browser(&second, "b.desktop", "B");
+        browser(&own, "b.desktop", "B with my options");
+        browser(&own, "z.desktop", "Z");
+
+        let precedence = [own.clone(), first.clone(), second.clone()];
+        let listing = [first, second, own];
+        let names: Vec<String> = discover_in(&precedence, &listing, root.path(), root.path())
+            .into_iter()
+            .map(|b| b.display_name)
+            .collect();
+
+        assert_eq!(names, ["A", "B with my options", "Z"]);
     }
 
     #[test]
