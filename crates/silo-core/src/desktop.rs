@@ -74,7 +74,7 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-        } else if line == "NoDisplay=true" {
+        } else if line == "NoDisplay=true" || line == "Hidden=true" {
             no_display = true;
         }
     }
@@ -93,14 +93,14 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
     })
 }
 
-/// Finds a .desktop file by its ID (e.g. "org.mozilla.firefox.desktop"), in
-/// the user's own applications directory or any that browsers are looked for in.
+/// Finds a .desktop file by its ID (e.g. "org.mozilla.firefox.desktop") in the
+/// folders browsers are looked for in.
 pub fn find_by_id(id: &str) -> Option<DesktopEntry> {
-    dirs::data_dir()
-        .map(|d| d.join("applications"))
+    crate::browser::desktop_dirs()
         .into_iter()
-        .chain(crate::browser::desktop_dirs())
-        .find_map(|dir| parse(&dir.join(id)))
+        .map(|dir| dir.join(id))
+        .find(|path| std::fs::read_to_string(path).is_ok())
+        .and_then(|path| parse(&path))
 }
 
 #[cfg(test)]

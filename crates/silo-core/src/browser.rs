@@ -178,27 +178,41 @@ fn read_local_state(local_state_path: &std::path::Path) -> (Vec<(String, String)
     (profiles, last_used)
 }
 
+/// The folders desktop files are read from, the person's own first. Where two
+/// hold a file of one name, the first is the one that counts.
 pub(crate) fn desktop_dirs() -> Vec<std::path::PathBuf> {
+    ordered_desktop_dirs(
+        dirs::data_dir(),
+        std::env::var("XDG_DATA_DIRS").ok(),
+        dirs::home_dir(),
+    )
+}
+
+fn ordered_desktop_dirs(
+    data_home: Option<std::path::PathBuf>,
+    xdg_dirs: Option<String>,
+    home: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
 
-    if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
+    if let Some(data_home) = data_home {
+        dirs.push(data_home.join("applications"));
+    }
+
+    if let Some(xdg_dirs) = xdg_dirs {
         for dir in xdg_dirs.split(':') {
             dirs.push(std::path::PathBuf::from(dir).join("applications"));
         }
     } else {
-        dirs.push("/usr/share/applications".into());
         dirs.push("/usr/local/share/applications".into());
-    }
-
-    if let Some(data_home) = dirs::data_dir() {
-        dirs.push(data_home.join("applications"));
+        dirs.push("/usr/share/applications".into());
     }
 
     // flatpak
-    dirs.push("/var/lib/flatpak/exports/share/applications".into());
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
     }
+    dirs.push("/var/lib/flatpak/exports/share/applications".into());
 
     // snap
     dirs.push("/var/lib/snapd/desktop/applications".into());
@@ -365,12 +379,17 @@ pub fn discover() -> Vec<BrowserEntry> {
 
         for entry in read_dir.flatten() {
             let path = entry.path();
+            // a file that can be read replaces any of its name further on,
+            // one that hides the browser included
             if path.extension().is_some_and(|e| e == "desktop")
+                && std::fs::read_to_string(&path).is_ok()
+                && seen_ids.insert(entry.file_name())
                 && let Some(de) = desktop::parse(&path)
-                    && de.is_browser() && de.id != "com.nofaff.Silo.desktop"
-                    && seen_ids.insert(de.id.clone()) {
-                        expand_entry(&de, &config_home, &home, &mut entries);
-                    }
+                && de.is_browser()
+                && de.id != "com.nofaff.Silo.desktop"
+            {
+                expand_entry(&de, &config_home, &home, &mut entries);
+            }
         }
     }
 
@@ -605,6 +624,18 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join(name)
+    }
+
+    #[test]
+    fn a_nearer_folder_of_desktop_files_comes_first() {
+        let dirs = ordered_desktop_dirs(Some("/h/share".into()), None, Some("/h".into()));
+        let at = |folder: &str| dirs.iter().position(|d| d == std::path::Path::new(folder)).unwrap();
+        assert_eq!(at("/h/share/applications"), 0);
+        assert!(at("/usr/local/share/applications") < at("/usr/share/applications"));
+        assert!(
+            at("/h/.local/share/flatpak/exports/share/applications")
+                < at("/var/lib/flatpak/exports/share/applications")
+        );
     }
 
     #[test]
