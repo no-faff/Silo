@@ -10,10 +10,15 @@ FIREFOX_NMH_DIR="${HOME}/.mozilla/native-messaging-hosts"
 
 echo "Installing Silo..."
 
-# Copy binary
+# Copy binary. It is written beside the old one and moved into place: a running
+# program can't be written into, so copying over it fails while Silo is open
 mkdir -p "${INSTALL_DIR}"
-cp "${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
-chmod +x "${INSTALL_DIR}/${BINARY_NAME}"
+# where the program is a link, the file it leads to is the one replaced
+target=$(readlink -f "${INSTALL_DIR}/${BINARY_NAME}")
+trap 'rm -f "${target}.new"' EXIT
+cp "${BINARY_NAME}" "${target}.new"
+chmod +x "${target}.new"
+mv -f "${target}.new" "${target}"
 
 # Install .desktop file, substituting the correct binary path
 mkdir -p "${DESKTOP_DIR}"

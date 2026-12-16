@@ -85,6 +85,22 @@ fn icon_install_path() -> PathBuf {
         .join("icons/hicolor/128x128/apps/com.nofaff.Silo.png")
 }
 
+/// The path of Linux's name for a running program whose file has been
+/// replaced, as install.sh replaces it, without the mark Linux adds.
+fn without_replaced_mark(program: PathBuf) -> PathBuf {
+    let marked = program.to_str().and_then(|p| p.strip_suffix(" (deleted)"));
+    match marked {
+        Some(unmarked) if !program.exists() => PathBuf::from(unmarked),
+        _ => program,
+    }
+}
+
+/// Where this program is, which is where its replacement is if it has been
+/// upgraded while running.
+pub(crate) fn current_program() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(without_replaced_mark)
+}
+
 /// Installs the icon and a launcher-only .desktop file (no MimeType) so
 /// Silo shows in the app launcher before the user sets it as default.
 pub fn install_launcher_entry() {
@@ -105,7 +121,7 @@ pub fn install_launcher_entry() {
     if dest.exists() {
         return; // Don't overwrite a full .desktop file from set_default_browser
     }
-    let binary = match std::env::current_exe() {
+    let binary = match current_program() {
         Ok(b) => b,
         Err(_) => return,
     };
@@ -135,7 +151,7 @@ pub fn install_launcher_entry() {
 /// Writes the .desktop file to ~/.local/share/applications/ pointing at
 /// the current binary, then updates the desktop database.
 pub fn install_desktop_file() -> Result<(), String> {
-    let binary = std::env::current_exe()
+    let binary = current_program()
         .map_err(|e| format!("could not find own binary path: {e}"))?;
 
     let contents = format!(
@@ -337,6 +353,18 @@ mod tests {
                     [Default Applications]\ntext/html=c.desktop\nx-scheme-handler/https=a.desktop;b.desktop;\n";
         assert_eq!(listed_default(list).as_deref(), Some("a.desktop"));
         assert_eq!(listed_default("[Default Applications]\ntext/html=c.desktop\n"), None);
+    }
+
+    #[test]
+    fn a_program_replaced_while_it_runs_keeps_its_path() {
+        let path = |p: &str| without_replaced_mark(PathBuf::from(p));
+        assert_eq!(path("/nowhere/bin/silo (deleted)"), PathBuf::from("/nowhere/bin/silo"));
+        assert_eq!(path("/nowhere/bin/silo"), PathBuf::from("/nowhere/bin/silo"));
+
+        let folder = tempfile::tempdir().unwrap();
+        let odd = folder.path().join("silo (deleted)");
+        std::fs::write(&odd, "").unwrap();
+        assert_eq!(without_replaced_mark(odd.clone()), odd, "a file of that name");
     }
 
     #[test]

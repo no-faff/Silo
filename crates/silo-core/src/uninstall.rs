@@ -272,7 +272,7 @@ fn claimed_by_package(program: &Path) -> Option<bool> {
 }
 
 fn remove_program() -> Result<(), ProgramLeft> {
-    let Ok(path) = std::env::current_exe() else {
+    let Ok(path) = register::current_program() else {
         return Ok(());
     };
     match std::fs::remove_file(&path) {
