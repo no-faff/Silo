@@ -116,18 +116,20 @@ pub fn choice(config: &Config, current: Option<&str>, found: Vec<BrowserEntry>) 
         desktop::find_by_id(id).filter(|e| restorable(e, &path)).map(|e| e.name)
     };
     let any_name = |id: &str| desktop::find_by_id(id).map(|e| e.name);
-    // The browser the person chose for links no rule matches, then the order
-    // they put the browsers in, then the ones they have not hidden. Within the
-    // last two, one on the app menu comes before one left off it
-    let off_menu = |id: &String| !desktop::find_by_id(id).is_some_and(|e| e.is_browser());
+    // The browser the person chose for links no rule matches, then the ones
+    // they have not hidden, then the hidden ones, so that links have somewhere
+    // to open when all are hidden. Each list is in the person's saved order.
+    // Of the browsers not in that order, those on the app menu come first
+    let place = |e: &BrowserEntry| {
+        let on_menu = desktop::find_by_id(&e.desktop_file).is_some_and(|d| d.is_browser());
+        (e.order_in(&config.browser_order), !on_menu)
+    };
     let mut others: Vec<String> = Vec::new();
     others.extend(config.fallback_browser.iter().map(|b| b.desktop_file.clone()));
-    others.extend(config.browser_order.iter().map(|b| b.desktop_file.clone()));
     let not_hidden = browser::with_config(found.clone(), config);
-    for list in [not_hidden, found] {
-        let mut ids: Vec<String> = list.into_iter().map(|b| b.desktop_file).collect();
-        ids.sort_by_key(off_menu);
-        others.extend(ids);
+    for mut list in [not_hidden, found] {
+        list.sort_by_cached_key(place);
+        others.extend(list.into_iter().map(|b| b.desktop_file));
     }
     let custom_here = config
         .custom_browsers
@@ -228,9 +230,9 @@ fn set_default(id: &str) -> Result<(), String> {
     })
 }
 
-fn change_default(config: &Config) -> DefaultBrowser {
+fn change_default(config: &Config, found: Vec<BrowserEntry>) -> DefaultBrowser {
     let current = register::default_to_replace();
-    let choice = choice(config, current.as_deref(), browser::discover());
+    let choice = choice(config, current.as_deref(), found);
     let id = match &choice {
         Choice::NotSilo => return DefaultBrowser::NotSilo,
         Choice::OnlyCustom => return DefaultBrowser::OnlyCustom,
@@ -347,8 +349,11 @@ fn remove_dead_link(home: &Path) {
 
 /// Uninstalls Silo, going on past whatever fails, and says what happened.
 pub fn uninstall(keep_config: bool) -> Report {
-    let config = crate::config::load();
-    let default = change_default(&config);
+    // settings saved by an earlier version are brought up to date first, as
+    // their order and hidden browsers may name profiles the old way
+    let (config, found) =
+        crate::migrate::load_and_detect(&crate::config::config_path(), browser::discover);
+    let default = change_default(&config, found);
     if let Some(home) = dirs::home_dir() {
         remove_helper(&home);
     }
