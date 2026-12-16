@@ -832,6 +832,23 @@ fn watch_settings(
     settings: &gtk::Window,
 ) {
     state.borrow_mut().settings_opened();
+    // The picker comes forward as the window is closed, while that still has
+    // the keyboard: GNOME may give a window no focus if it asks once the
+    // window has gone. Settings' own handler is connected after this one where
+    // the picker was there first, so this one is an after-handler, which runs
+    // only when no other handler has stopped the close
+    let (app_at_close, picker_at_close) = (app.clone(), picker.clone());
+    settings.connect_local("close-request", true, move |values| {
+        let closing = values[0].get::<gtk::Window>().expect("the window closing");
+        let another = app_at_close
+            .windows()
+            .iter()
+            .any(|w| *w != closing && w.is::<adw::PreferencesWindow>());
+        if !another && let Some(picker) = picker_at_close.upgrade().filter(|p| p.is_realized()) {
+            picker.present();
+        }
+        Some(false.to_value())
+    });
     let (app, picker, state) = (app.clone(), picker.clone(), state.clone());
     // a destroyed window does not emit destroy while anything still holds it,
     // but it is always unrealized

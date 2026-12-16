@@ -1817,6 +1817,7 @@ pub fn show_on_page(
         });
     }
 
+    let confirmed = std::rc::Rc::new(std::cell::Cell::new(false));
     window.connect_close_request(move |win| {
         if uninstalling.get() {
             return gtk::glib::Propagation::Stop;
@@ -1831,6 +1832,11 @@ pub fn show_on_page(
             return gtk::glib::Propagation::Proceed;
         }
 
+        // closing was confirmed in the dialog below
+        if confirmed.get() {
+            return gtk::glib::Propagation::Proceed;
+        }
+
         // Not default yet: warn the user
         let dialog = adw::AlertDialog::builder()
             .heading("Silo is not your default browser")
@@ -1842,9 +1848,13 @@ pub fn show_on_page(
         dialog.set_default_response(Some("back"));
 
         let win_ref = win.clone();
+        let confirmed = confirmed.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "close" {
-                win_ref.destroy();
+                // closed rather than destroyed, so that a picker waiting for
+                // this window hears of it while the click is fresh
+                confirmed.set(true);
+                win_ref.close();
             } else {
                 win_ref.set_visible_page_name("welcome");
             }
