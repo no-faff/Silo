@@ -105,9 +105,11 @@ fn restorable(entry: &desktop::DesktopEntry, path: &[PathBuf]) -> bool {
 /// `found` is the browsers detected on it.
 pub fn choice(config: &Config, current: Option<&str>, found: Vec<BrowserEntry>) -> Choice {
     let path = launcher::path_folders();
+    let listed: std::collections::HashSet<String> =
+        found.iter().map(|b| b.desktop_file.clone()).collect();
     let installed = |id: &str| {
         desktop::find_by_id(id)
-            .filter(|e| e.is_browser() && !launcher::program_is_missing(&e.exec, &path))
+            .filter(|e| listed.contains(id) && !launcher::program_is_missing(&e.exec, &path))
             .map(|e| e.name)
     };
     let restored = |id: &str| {
@@ -115,12 +117,18 @@ pub fn choice(config: &Config, current: Option<&str>, found: Vec<BrowserEntry>) 
     };
     let any_name = |id: &str| desktop::find_by_id(id).map(|e| e.name);
     // The browser the person chose for links no rule matches, then the order
-    // they put the browsers in, then the ones they have not hidden
+    // they put the browsers in, then the ones they have not hidden. Within the
+    // last two, one on the app menu comes before one left off it
+    let off_menu = |id: &String| !desktop::find_by_id(id).is_some_and(|e| e.is_browser());
     let mut others: Vec<String> = Vec::new();
     others.extend(config.fallback_browser.iter().map(|b| b.desktop_file.clone()));
     others.extend(config.browser_order.iter().map(|b| b.desktop_file.clone()));
-    others.extend(browser::with_config(found.clone(), config).into_iter().map(|b| b.desktop_file));
-    others.extend(found.into_iter().map(|b| b.desktop_file));
+    let not_hidden = browser::with_config(found.clone(), config);
+    for list in [not_hidden, found] {
+        let mut ids: Vec<String> = list.into_iter().map(|b| b.desktop_file).collect();
+        ids.sort_by_key(off_menu);
+        others.extend(ids);
+    }
     let custom_here = config
         .custom_browsers
         .iter()

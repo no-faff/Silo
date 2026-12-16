@@ -464,9 +464,8 @@ fn discover_in(
         }
     }
 
-    let browser = |path: &std::path::Path| {
-        desktop::parse(path)
-            .filter(|de| de.is_browser() && de.id != "com.nofaff.Silo.desktop")
+    let parse = |path: &std::path::Path| {
+        desktop::parse(path).filter(|de| de.id != "com.nofaff.Silo.desktop")
     };
     let mut entries = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
@@ -475,12 +474,15 @@ fn discover_in(
             continue;
         };
         // a name takes its place from the first folder that holds a browser
-        // of it, whichever file it is read from
+        // of it, whichever file it is read from. One the app menu shows nowhere
+        // is left out, as a package's second file for a browser is; one a
+        // person has only taken off their menu is kept
         for entry in read_dir.flatten() {
             let name = entry.file_name();
             if !seen_ids.contains(&name)
-                && browser(&entry.path()).is_some()
-                && let Some(de) = winners.get(&name).and_then(|path| browser(path))
+                && parse(&entry.path()).is_some_and(|de| de.is_browser())
+                && let Some(de) = winners.get(&name).and_then(|path| parse(path))
+                && de.opens_links()
             {
                 seen_ids.insert(name);
                 expand_entry(&de, config_home, home, &mut entries);

@@ -11,8 +11,15 @@ pub struct DesktopEntry {
 }
 
 impl DesktopEntry {
+    /// Whether the app menu offers it as a browser.
     pub fn is_browser(&self) -> bool {
-        !self.no_display && self.mime_types.iter().any(|m| m == "x-scheme-handler/http")
+        !self.no_display && self.opens_links()
+    }
+
+    /// Whether it claims web links and is not marked deleted. One left off the
+    /// app menu (NoDisplay) still does.
+    pub fn opens_links(&self) -> bool {
+        !self.hidden && self.mime_types.iter().any(|m| m == "x-scheme-handler/http")
     }
 
     /// First token of the Exec line (strips %u, %f etc).
