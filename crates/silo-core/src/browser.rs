@@ -635,11 +635,18 @@ fn chromium_entries(
     profiles: Vec<(String, String)>,
     last_used: Option<String>,
 ) -> Vec<BrowserEntry> {
-    // the profile last used, or `Default`, or with neither listed the first: a
-    // saved rule that names no profile then still has one to open
+    // the profile the launcher names, or the one last used, or `Default`, or
+    // with none of those listed the first: a saved rule that names no profile
+    // then still has one to open
     let listed = |wanted: &str| profiles.iter().any(|(dir, _)| dir == wanted);
-    let default = last_used
-        .filter(|last| listed(last))
+    // Chromium takes the last of the flags given, so a row's own, which comes
+    // after the launcher's, is the one that counts
+    let pinned = shlex::split(&de.exec).and_then(|words| {
+        words.iter().rev().find_map(|w| w.strip_prefix("--profile-directory=")).map(String::from)
+    });
+    let default = pinned
+        .filter(|folder| listed(folder))
+        .or_else(|| last_used.filter(|last| listed(last)))
         .or_else(|| listed("Default").then(|| "Default".into()))
         .or_else(|| profiles.first().map(|(dir, _)| dir.clone()))
         .unwrap_or_default();
@@ -1479,6 +1486,38 @@ mod tests {
             .map(|e| e.display_name)
             .collect();
         assert_eq!(defaults, ["Chromium - One"]);
+    }
+
+    #[test]
+    fn a_launcher_that_names_its_profile_opens_that_one_by_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let profiles = [("Default", "A"), ("Profile 1", "One"), ("Work", "W")];
+        state(home, ".config/chromium", &profiles, Some("Default"));
+        let default_of = |exec: &str| {
+            expanded(&chromium_entry("chromium.desktop", exec), home)
+                .into_iter()
+                .filter(|e| e.default_profile)
+                .map(|e| e.display_name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(default_of("chromium --profile-directory=Work %U"), ["Chromium - W"]);
+        // the last one given counts, as it does to Chromium
+        let twice = "chromium --profile-directory=Work \"--profile-directory=Profile 1\" %U";
+        assert_eq!(default_of(twice), ["Chromium - One"]);
+        // pinned to a folder that is not there yet
+        assert_eq!(default_of("chromium --profile-directory=New %U"), ["Chromium - A"]);
+
+        let de = chromium_entry("chromium.desktop", "chromium --profile-directory=Work %U");
+        let rows = expanded(&de, home);
+        assert_eq!(rows.len(), 3, "every profile is still listed");
+        // a row's own flag comes after the launcher's, so it is the one that counts
+        let row = rows.iter().find(|e| e.display_name == "Chromium - One").unwrap();
+        let words = crate::launcher::words(row, Some("https://x.org/")).unwrap();
+        let at = |flag: &str| words.iter().position(|w| w == flag).unwrap();
+        assert!(at("--profile-directory=Work") < at("--profile-directory=Profile 1"), "{words:?}");
+        // and a setting saved for that row still finds it
+        assert!(row.answers_to("chromium.desktop", Some("--profile-directory='Profile 1'")));
     }
 
     #[test]
