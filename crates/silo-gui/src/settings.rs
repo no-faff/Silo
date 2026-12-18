@@ -861,7 +861,7 @@ pub fn show_on_page(
             .map(|entry| entry.name);
 
         match current_name {
-            Some(name) => format!("You need to do this to allow Silo to work. Your current default, {name}, has been saved and will be restored if you uninstall Silo."),
+            Some(name) => silo_core::uninstall::welcome_promise(&name),
             None => "You need to do this to allow Silo to work.".to_string(),
         }
     };

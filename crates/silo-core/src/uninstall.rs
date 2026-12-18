@@ -167,6 +167,15 @@ pub fn page_description(choice: &Choice) -> String {
     }
 }
 
+/// What the Welcome page says, before Silo is the default browser, about the
+/// browser that is the default now. Uninstalling restores it only when Silo is
+/// still the default then, and only while it is installed.
+pub fn welcome_promise(name: &str) -> String {
+    format!(
+        "You need to do this to allow Silo to work. If Silo is still your default browser when you uninstall it, {name} becomes your default browser again, as long as it is still installed."
+    )
+}
+
 /// The subtitle of the Uninstall row.
 pub fn row_subtitle(choice: &Choice) -> String {
     match choice {
@@ -756,6 +765,14 @@ mod tests {
         assert_eq!(
             confirm_body(&replace),
             "This will remove Silo, its settings and rules, and the helper its browser extension uses. Old, your default browser before Silo, is no longer installed, so BBB will become your default browser."
+        );
+    }
+
+    #[test]
+    fn the_welcome_page_promises_only_what_uninstalling_does() {
+        assert_eq!(
+            welcome_promise("AAA"),
+            "You need to do this to allow Silo to work. If Silo is still your default browser when you uninstall it, AAA becomes your default browser again, as long as it is still installed."
         );
     }
 
