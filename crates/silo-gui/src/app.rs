@@ -201,7 +201,7 @@ fn handle_url(app: &adw::Application, url: &str) {
         match problem {
             Some(why) => {
                 let hold = std::cell::RefCell::new(Some(app.hold()));
-                show_config_problem(None, &why, move || {
+                show_config_problem(None, &why, Unread::LinkNotOpened, move || {
                     hold.borrow_mut().take();
                 });
             }
@@ -235,7 +235,7 @@ fn handle_url(app: &adw::Application, url: &str) {
     };
     let picker = crate::picker::show(app, &link, &browsers, &config);
     if let Some(why) = problem {
-        show_config_problem(Some(picker.upcast_ref()), &why, || {});
+        show_config_problem(Some(picker.upcast_ref()), &why, Unread::Link, || {});
     }
 }
 
@@ -332,23 +332,27 @@ pub fn save_config(config: &Config) -> bool {
         && !SHOWING.get()
     {
         SHOWING.set(true);
-        show_save_error(Some(&parent), &e, || SHOWING.set(false));
+        show_save_error(Some(&parent), &e, Unread::Settings, || SHOWING.set(false));
     }
     false
 }
 
 /// Tells the user why the config was not saved: because the settings file has
 /// a mistake in it, or for another reason, such as a folder that cannot be
-/// written to. `on_close` runs when the message is dismissed.
+/// written to. `place` says what the save was for, which the message about a
+/// file with a mistake in it names. `on_close` runs when the message is
+/// dismissed.
 pub fn show_save_error(
     parent: Option<&gtk::Window>,
     error: &std::io::Error,
+    place: Unread,
     on_close: impl Fn() + 'static,
 ) {
     if error.kind() == std::io::ErrorKind::InvalidData {
         show_config_problem(
             parent,
             error.to_string().trim_start_matches("invalid config: "),
+            place,
             on_close,
         );
     } else {
@@ -362,20 +366,81 @@ pub fn show_save_error(
     }
 }
 
-/// Tells the user their settings file cannot be read, and where.
-/// `on_close` runs when the dialog is dismissed.
+/// Where Silo says that the settings file can't be read. Loading such a file
+/// gives the default settings, and saving over it is refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unread {
+    /// Settings, which shows the defaults, or a change made in it.
+    Settings,
+    /// A link, over the picker. No rule, hidden browser or browser for links
+    /// no rule matches was used for it.
+    Link,
+    /// A link with no browser to offer, which is not opened. The browsers
+    /// added by hand are in the file.
+    LinkNotOpened,
+    /// "Always" in the picker, which starts the chosen browser with the link
+    /// once the message is closed.
+    Choice,
+}
+
+/// What the message says in `place`, and whether it offers to open Settings.
+pub struct UnreadText {
+    pub body: &'static str,
+    pub open_settings: bool,
+}
+
+pub fn unread_text(place: Unread) -> UnreadText {
+    let (body, open_settings) = match place {
+        Unread::Settings => (
+            "Your settings file has a mistake in it, so Silo is showing the default settings and won't save any changes over it. Fix the mistake and open Settings again, or use Import config on the Rules tab.",
+            false,
+        ),
+        Unread::Link => (
+            "Silo can't read your settings file, so none of your settings were used for this link. Choose a browser for it here. To put your settings right, fix the file, or open Settings and use Import config on the Rules tab.",
+            true,
+        ),
+        Unread::LinkNotOpened => (
+            "Silo can't read your settings file, and it found no browser installed, so this link wasn't opened. Any browser you added by hand is in that file. To put your settings right, fix the file, or open Settings and use Import config on the Rules tab.",
+            true,
+        ),
+        Unread::Choice => (
+            "Silo can't read your settings file, so it can't save this choice. The link opens in the browser you chose when you close this message. To put your settings right, fix the file, or open Settings and use Import config on the Rules tab.",
+            false,
+        ),
+    };
+    UnreadText { body, open_settings }
+}
+
+/// Tells the user their settings file cannot be read, and where. The message
+/// for a link that no browser has been chosen for yet offers to open Settings
+/// on the Rules tab, where Import config is; a picker underneath keeps the
+/// link while Settings is open. `on_close` runs when the dialog is dismissed,
+/// whichever way.
 pub fn show_config_problem(
     parent: Option<&gtk::Window>,
     why: &str,
+    place: Unread,
     on_close: impl Fn() + 'static,
 ) {
-    show_message(
-        parent,
+    let text = unread_text(place);
+    let dialog = message_dialog(
         "Silo can't read your settings",
-        "Your settings file has a mistake in it, so Silo is showing the default settings and won't save any changes over it. Fix the mistake and open Settings again, or use Import config on the Rules tab.",
+        text.body,
         &format!("{}\n{why}", silo_core::config::config_path().display()),
-        on_close,
     );
+    if text.open_settings {
+        dialog.add_responses(&[("settings", "Open Settings")]);
+        dialog.set_response_appearance("settings", adw::ResponseAppearance::Suggested);
+    }
+    dialog.connect_response(None, move |_, response| {
+        if response == "settings"
+            && let Some(app) = gio::Application::default().and_downcast::<adw::Application>()
+        {
+            crate::settings::show_rules_page(&app);
+        }
+        on_close();
+    });
+    dialog.present(parent);
 }
 
 /// A message with some selectable detail under it and one Close button.
@@ -386,6 +451,13 @@ fn show_message(
     detail: &str,
     on_close: impl Fn() + 'static,
 ) {
+    let dialog = message_dialog(heading, body, detail);
+    dialog.connect_response(None, move |_, _| on_close());
+    dialog.present(parent);
+}
+
+/// The same, not yet shown, for more responses to be added after Close.
+fn message_dialog(heading: &str, body: &str, detail: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::builder().heading(heading).body(body).build();
     let place = gtk::Label::builder()
         .label(detail)
@@ -398,8 +470,7 @@ fn show_message(
     place.set_focusable(false);
     dialog.set_extra_child(Some(&place));
     dialog.add_responses(&[("close", "Close")]);
-    dialog.connect_response(None, move |_, _| on_close());
-    dialog.present(parent);
+    dialog
 }
 
 #[cfg(test)]
@@ -416,5 +487,28 @@ mod tests {
         assert_eq!(asked(&["--keep-config"]), None);
         assert_eq!(asked(&["--uninstall", "https://example.com"]), None);
         assert_eq!(asked(&[]), None);
+    }
+
+    #[test]
+    fn the_settings_message_says_what_became_of_the_link() {
+        let settings = unread_text(Unread::Settings);
+        assert!(settings.body.contains("default settings"), "{}", settings.body);
+        assert!(!settings.open_settings);
+
+        // a link is never told about Settings being open, or about the
+        // defaults, which the person did not see
+        for place in [Unread::Link, Unread::LinkNotOpened, Unread::Choice] {
+            let text = unread_text(place);
+            assert!(text.body.starts_with("Silo can't read your settings file"), "{}", text.body);
+            assert!(!text.body.contains("again"), "{}", text.body);
+            assert!(text.body.contains("Import config on the Rules tab"), "{}", text.body);
+        }
+        assert!(unread_text(Unread::Link).body.contains("Choose a browser for it here"));
+        assert!(unread_text(Unread::Link).open_settings);
+        assert!(unread_text(Unread::LinkNotOpened).body.contains("this link wasn't opened"));
+        assert!(unread_text(Unread::LinkNotOpened).open_settings);
+        // closing the message is what opens the link
+        assert!(unread_text(Unread::Choice).body.contains("when you close this message"));
+        assert!(!unread_text(Unread::Choice).open_settings);
     }
 }

@@ -1416,7 +1416,7 @@ fn always_open(window: &adw::ApplicationWindow, list: &PickerList, entry: &Brows
         *list.waiting.borrow_mut() = Some((entry.clone(), list.url.clone()));
         let waiting = list.waiting.clone();
         let win = window.clone();
-        crate::app::show_save_error(Some(window.upcast_ref()), &e, move || {
+        crate::app::show_save_error(Some(window.upcast_ref()), &e, crate::app::Unread::Choice, move || {
             let Some((entry, url)) = waiting.borrow_mut().take() else {
                 return;
             };

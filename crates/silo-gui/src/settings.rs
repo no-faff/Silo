@@ -814,7 +814,12 @@ pub fn show(app: &adw::Application, config: &Config, browsers: &[BrowserEntry]) 
     present_open(app).unwrap_or_else(|| {
         let window = show_on_page(app, config, browsers, None);
         if let Some(why) = config::problem() {
-            crate::app::show_config_problem(Some(window.upcast_ref()), &why, || {});
+            crate::app::show_config_problem(
+                Some(window.upcast_ref()),
+                &why,
+                crate::app::Unread::Settings,
+                || {},
+            );
         }
         window
     })
