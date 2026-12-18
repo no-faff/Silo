@@ -79,13 +79,21 @@ pub fn install_of(exec: &str) -> Install {
 
     // /snap/bin, or /var/lib/snapd/snap/bin on Fedora, Arch and others. The
     // command there is the snap's name, or name.app, and may be one word of a
-    // shell command that is itself one token
+    // shell command that is itself one token, where a PATH setting can name
+    // the folder before the command does
     let snap = tokens.iter().find_map(|t| {
-        let (_, after) = t.split_once("/snap/bin/")?;
-        let name = after.split(|c: char| c == '.' || c == '"' || c == '\'' || c.is_whitespace()).next()?;
-        // a snap's name, which the rest of a PATH setting is not
-        let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        (is_name && !name.is_empty()).then_some(name)
+        t.match_indices("/snap/bin/").find_map(|(at, folder)| {
+            let after = &t[at + folder.len()..];
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(after.len());
+            let (name, rest) = after.split_at(end);
+            // a folder in a PATH setting is followed by the `:` before the next
+            // one, and a folder under /snap/bin by a `/`. A command's name can
+            // be followed by its app's name or anything a shell puts after it
+            let folder = rest.starts_with([':', '/']);
+            (!name.is_empty() && !folder).then_some(name)
+        })
     });
     if let Some(name) = snap {
         return Install::Snap(name.to_string());
@@ -761,6 +769,12 @@ Locked=1
         for exec in [
             "sh -c \"/snap/bin/firefox %u\"",
             "sh -c \"exec '/snap/bin/firefox' \\\"$@\\\"\"",
+            "sh -c \"PATH=/snap/bin/:$PATH exec /snap/bin/firefox %u\"",
+            "sh -c \"/snap/bin/firefox %u;true\"",
+            "bash -c \"/snap/bin/firefox&&exit\"",
+            "sh -c \"(/snap/bin/firefox)\"",
+            "sh -c \"/snap/bin/firefox>/dev/null\"",
+            "sh -c \"{ /snap/bin/firefox;}\"",
         ] {
             assert_eq!(install_of(exec), Install::Snap("firefox".into()), "{exec}");
         }
@@ -769,6 +783,8 @@ Locked=1
     #[test]
     fn a_path_setting_that_names_snaps_folder_is_not_a_snap() {
         let exec = "env PATH=/snap/bin/:/usr/bin brave %U";
+        assert_eq!(install_of(exec), Install::Native);
+        let exec = "env PATH=/snap/bin/brave:/usr/bin brave %U";
         assert_eq!(install_of(exec), Install::Native);
         let exec = "env PATH=/snap/bin/:/usr/bin /snap/bin/brave %U";
         assert_eq!(install_of(exec), Install::Snap("brave".into()));
