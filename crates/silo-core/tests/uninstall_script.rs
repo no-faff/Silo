@@ -111,3 +111,137 @@ fn a_linked_program_that_cannot_be_removed_keeps_its_link_and_is_reported() {
     assert!(said.contains("could not be removed"), "{said}");
     assert!(!said.contains("Silo uninstalled."), "{said}");
 }
+
+/// Puts the extension's helper and its manifest where install.sh puts them,
+/// and returns the two.
+fn helper(home: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let folder = home.join(".local/lib/silo");
+    write_program(&folder.join("silo-host.py"), "");
+    let manifest = home.join(".mozilla/native-messaging-hosts/com.nofaff.silo.json");
+    let path = folder.join("silo-host.py");
+    write_program(&manifest, &format!("{{\"path\": \"{}\"}}", path.display()));
+    (folder, manifest)
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Whether this process can write in a folder made read-only, as root can.
+fn writes_anywhere(folder: &Path) -> bool {
+    let wrote = std::fs::write(folder.join("probe"), "").is_ok();
+    if wrote {
+        eprintln!("skipped: this process can write in a read-only folder, as root can");
+    }
+    wrote
+}
+
+#[test]
+fn a_list_that_cannot_be_written_is_named_and_the_rest_removed() {
+    let home = tempfile::tempdir().unwrap();
+    write_program(&home.path().join("fake/xdg-settings"), "#!/bin/sh\n");
+    let (folder, manifest) = helper(home.path());
+    // as home-manager links it into the read-only store
+    let store = home.path().join("store");
+    let names = "[Default Applications]\nx-scheme-handler/https=com.nofaff.Silo.desktop;\n";
+    write_program(&store.join("mimeapps.list"), names);
+    let list = home.path().join(".config/mimeapps.list");
+    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+    symlink(store.join("mimeapps.list"), &list).unwrap();
+    set_mode(&store, 0o555);
+    if writes_anywhere(&store) {
+        return;
+    }
+
+    let ended = script(home.path()).output().expect("bash runs");
+    set_mode(&store, 0o755);
+
+    let said = String::from_utf8_lossy(&ended.stdout);
+    let told = format!(
+        "Silo could not change {}, a link to {}, which can't be written, so it may still name Silo as your \
+         default browser. Take Silo out of that file, or out of whatever writes it.",
+        list.display(),
+        std::fs::canonicalize(store.join("mimeapps.list")).unwrap().display()
+    );
+    assert!(!folder.exists(), "the helper is left: {said}");
+    assert!(!manifest.exists(), "its manifest is left");
+    assert!(said.contains(&told), "{said}");
+    assert!(said.contains("Silo uninstalled."), "{said}");
+    assert_eq!(ended.status.code(), Some(1), "{said}");
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), names);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_does_not_stop_the_uninstall() {
+    let home = tempfile::tempdir().unwrap();
+    write_program(&home.path().join("fake/xdg-settings"), "#!/bin/sh\n");
+    let (folder, _) = helper(home.path());
+    let list = home.path().join(".config/mimeapps.list");
+    write_program(&list, "[Default Applications]\nx-scheme-handler/https=com.nofaff.Silo.desktop;\n");
+    set_mode(&list, 0o000);
+    let readable = std::fs::read(&list).is_ok();
+
+    let ended = script(home.path()).output().expect("bash runs");
+    set_mode(&list, 0o644);
+    if readable {
+        eprintln!("skipped: this process can read a file it has no permission to");
+        return;
+    }
+
+    let said = String::from_utf8_lossy(&ended.stdout);
+    assert!(!folder.exists(), "the helper is left: {said}");
+    assert!(said.contains("Silo uninstalled."), "{said}");
+    assert!(ended.status.success(), "{said}");
+}
+
+#[test]
+fn a_program_in_a_folder_that_cannot_be_written_is_reported_and_the_rest_removed() {
+    let home = tempfile::tempdir().unwrap();
+    write_program(&home.path().join("fake/xdg-settings"), "#!/bin/sh\n");
+    let (folder, manifest) = helper(home.path());
+    let bin = home.path().join(".local/bin");
+    // one from before 1.4.1, which does not know how to uninstall itself
+    write_program(&bin.join("silo"), "#!/bin/sh\n");
+    set_mode(&bin, 0o555);
+    if writes_anywhere(&bin) {
+        set_mode(&bin, 0o755);
+        return;
+    }
+
+    let ended = script(home.path()).output().expect("bash runs");
+    set_mode(&bin, 0o755);
+
+    let said = String::from_utf8_lossy(&ended.stdout);
+    assert!(!folder.exists(), "the helper is left: {said}");
+    assert!(!manifest.exists(), "its manifest is left");
+    assert!(bin.join("silo").exists());
+    let told = format!("Silo's program, {}, could not be removed.", bin.join("silo").display());
+    assert!(said.contains(&told), "{said}");
+    assert!(!said.contains("Silo uninstalled."), "{said}");
+    assert_eq!(ended.status.code(), Some(1), "{said}");
+}
+
+#[test]
+fn a_desktop_entry_that_cannot_be_removed_does_not_stop_the_uninstall() {
+    let home = tempfile::tempdir().unwrap();
+    write_program(&home.path().join("fake/xdg-settings"), "#!/bin/sh\n");
+    let (folder, manifest) = helper(home.path());
+    let applications = home.path().join(".local/share/applications");
+    write_program(&applications.join("com.nofaff.Silo.desktop"), "[Desktop Entry]\n");
+    set_mode(&applications, 0o555);
+    if writes_anywhere(&applications) {
+        set_mode(&applications, 0o755);
+        return;
+    }
+
+    let ended = script(home.path()).output().expect("bash runs");
+    set_mode(&applications, 0o755);
+
+    let said = String::from_utf8_lossy(&ended.stdout);
+    let errors = String::from_utf8_lossy(&ended.stderr);
+    assert!(!folder.exists(), "the helper is left: {said}");
+    assert!(!manifest.exists(), "its manifest is left");
+    assert!(errors.contains("com.nofaff.Silo.desktop"), "rm's own reason is not shown: {errors}");
+    assert!(!said.contains("Silo uninstalled."), "{said}");
+    assert_eq!(ended.status.code(), Some(1), "{said}");
+}

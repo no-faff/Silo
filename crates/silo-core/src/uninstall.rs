@@ -55,6 +55,8 @@ pub struct ProgramLeft {
 pub struct Report {
     pub default: DefaultBrowser,
     pub program: Result<(), ProgramLeft>,
+    /// The mimeapps.list files that name Silo and could not be changed.
+    pub lists: Vec<register::ListLeft>,
 }
 
 /// `current` is the default browser now, or None when it could not be asked.
@@ -366,10 +368,12 @@ pub fn uninstall(keep_config: bool) -> Report {
     }
     // While Silo may still be the default and its program is still there, the
     // entry stays, so that links go on opening
-    if !keeps_entry(&default, keep_config, program.is_ok()) {
-        register::remove_registration();
-    }
-    Report { default, program }
+    let lists = if keeps_entry(&default, keep_config, program.is_ok()) {
+        Vec::new()
+    } else {
+        register::remove_registration()
+    };
+    Report { default, program, lists }
 }
 
 impl Report {
@@ -409,6 +413,16 @@ impl Report {
                 "Silo could not change your default browser: {reason}. Choose one in your system's settings."
             )),
         }
+        let unchanged = "which can't be written, so it may still name Silo as your default browser. Take Silo out of that file, or out of whatever writes it.";
+        for list in &self.lists {
+            let path = list.path.display();
+            lines.push(match &list.target {
+                Some(target) => {
+                    format!("Silo could not change {path}, a link to {}, {unchanged}", target.display())
+                }
+                None => format!("Silo could not change {path}, {unchanged}"),
+            });
+        }
         if let Err(left) = &self.program {
             let path = left.path.display();
             lines.push(if left.by_package {
@@ -423,6 +437,7 @@ impl Report {
     /// Whether something is left for the person to do.
     pub fn failed(&self) -> bool {
         self.program.is_err()
+            || !self.lists.is_empty()
             || matches!(self.default, DefaultBrowser::Failed { .. } | DefaultBrowser::OnlyCustom)
     }
 }
@@ -700,7 +715,7 @@ mod tests {
                 reason: "Permission denied".into(),
             }),
         };
-        Report { default, program }
+        Report { default, program, lists: Vec::new() }
     }
 
     #[test]
@@ -734,6 +749,27 @@ mod tests {
             confirm_body(&replace),
             "This will remove Silo, its settings and rules, and the helper its browser extension uses. Old, your default browser before Silo, is no longer installed, so BBB will become your default browser."
         );
+    }
+
+    #[test]
+    fn each_list_that_could_not_be_changed_is_named() {
+        let mut done = report(DefaultBrowser::Restored { name: "AAA".into() }, Some(false));
+        done.lists = vec![
+            register::ListLeft { path: "/home/ann/.config/mimeapps.list".into(), target: Some("/nix/store/x/mimeapps.list".into()) },
+            register::ListLeft { path: "/home/ann/.local/share/applications/mimeapps.list".into(), target: None },
+        ];
+        assert_eq!(
+            done.lines(),
+            [
+                "AAA is your default browser again.",
+                "Silo could not change /home/ann/.config/mimeapps.list, a link to /nix/store/x/mimeapps.list, which can't be written, so it may still name Silo as your default browser. Take Silo out of that file, or out of whatever writes it.",
+                "Silo could not change /home/ann/.local/share/applications/mimeapps.list, which can't be written, so it may still name Silo as your default browser. Take Silo out of that file, or out of whatever writes it.",
+                "Silo's program, /usr/bin/silo, could not be removed: Permission denied.",
+            ]
+        );
+        done.program = Ok(());
+        assert_eq!(done.heading(false), Some("Silo has been uninstalled"));
+        assert!(done.failed(), "a list still names Silo");
     }
 
     #[test]

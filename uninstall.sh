@@ -39,7 +39,7 @@ if [ -x "${PROGRAM}" ] && grep -qaF -- '--keep-config' "${PROGRAM}" \
     status=0
     if [ "${delete_config}" = yes ]; then
         "${PROGRAM}" --uninstall || status=$?
-        rm -rf "${CONFIG_DIR}"
+        rm -rf "${CONFIG_DIR}" || status=1
     else
         "${PROGRAM}" --uninstall --keep-config || status=$?
     fi
@@ -81,13 +81,16 @@ entry="${DESKTOP_DIR}/${DESKTOP_FILE}"
 started=""
 if [ -f "${entry}" ]; then
     # Silo's own line: the program, behind env where its path needs quoting
-    started=$(sed -n -e 's/^Exec=env /Exec=/' -e 's/^Exec="\([^"]*\)".*/\1/p' -e 's/^Exec=\([^" ][^ ]*\).*/\1/p' "${entry}" | head -1)
+    started=$(sed -n -e 's/^Exec=env /Exec=/' -e 's/^Exec="\([^"]*\)".*/\1/p' -e 's/^Exec=\([^" ][^ ]*\).*/\1/p' "${entry}" | head -1) \
+        || started=""
 fi
 if [ "${current}" != "${DESKTOP_FILE}" ] && ! command -v "${started}" >/dev/null 2>&1; then
     for list in "${CONFIG_HOME}/mimeapps.list" "${DATA_HOME}/applications/mimeapps.list"; do
         [ -f "${list}" ] || continue
+        # one that can't be read records nothing that can be known
         listed=$(awk -F= '/^\[/ { defaults = ($0 == "[Default Applications]") }
-            defaults && $1 ~ /^x-scheme-handler\/https?$/ { split($2, ids, ";"); print ids[1]; exit }' "${list}")
+            defaults && $1 ~ /^x-scheme-handler\/https?$/ { split($2, ids, ";"); print ids[1]; exit }' \
+            "${list}" 2>/dev/null) || listed=""
         if [ -n "${listed}" ]; then
             if [ "${listed}" = "${DESKTOP_FILE}" ]; then
                 current="${DESKTOP_FILE}"
@@ -116,6 +119,10 @@ if [ "${current}" = "${DESKTOP_FILE}" ]; then
     fi
 fi
 
+# Each removal goes on past one that fails, whose own message says why, so
+# that one thing left does not leave the rest
+kept=no
+
 # the program a link leads to goes too, and the link stays while it does
 left=""
 if [ -L "${PROGRAM}" ] && [ -e "${PROGRAM}" ]; then
@@ -123,17 +130,33 @@ if [ -L "${PROGRAM}" ] && [ -e "${PROGRAM}" ]; then
     rm -f -- "${target}" || left="${target}"
 fi
 if [ -z "${left}" ]; then
-    rm -f "${PROGRAM}"
+    rm -f "${PROGRAM}" || left="${PROGRAM}"
 fi
 
 for data in "${DATA_HOME}" "${HOME}/.local/share"; do
-    rm -f "${data}/applications/${DESKTOP_FILE}"
-    rm -f "${data}/icons/hicolor/128x128/apps/com.nofaff.Silo.png"
+    rm -f "${data}/applications/${DESKTOP_FILE}" || kept=yes
+    rm -f "${data}/icons/hicolor/128x128/apps/com.nofaff.Silo.png" || kept=yes
 done
-for list in "${CONFIG_HOME}/mimeapps.list" "${DATA_HOME}/applications/mimeapps.list" "${DESKTOP_DIR}/mimeapps.list"; do
-    if [ -f "${list}" ]; then
-        # take Silo out of each line that names it, and drop a line left empty
-        sed -i --follow-symlinks '/com\.nofaff\.Silo\.desktop/{s/com\.nofaff\.Silo\.desktop;\{0,1\}//g;/=$/d}' "${list}"
+lists=("${CONFIG_HOME}/mimeapps.list" "${DATA_HOME}/applications/mimeapps.list")
+if [ "${DESKTOP_DIR}" != "${DATA_HOME}/applications" ]; then
+    lists+=("${DESKTOP_DIR}/mimeapps.list")
+fi
+unchanged=no
+for list in "${lists[@]}"; do
+    # one that can't be read is left, as nothing is known of what it names
+    if [ -f "${list}" ] && grep -qF "${DESKTOP_FILE}" "${list}" 2>/dev/null; then
+        # take Silo out of each line that names it, and drop a line left empty.
+        # A list linked into a read-only folder, as home-manager links it,
+        # can't be changed, and the line below says so in place of sed
+        if ! sed -i --follow-symlinks '/com\.nofaff\.Silo\.desktop/{s/com\.nofaff\.Silo\.desktop;\{0,1\}//g;/=$/d}' "${list}" 2>/dev/null; then
+            unchanged=yes
+            if [ -L "${list}" ]; then
+                where="${list}, a link to $(readlink -f "${list}"),"
+            else
+                where="${list},"
+            fi
+            echo "Silo could not change ${where} which can't be written, so it may still name Silo as your default browser. Take Silo out of that file, or out of whatever writes it."
+        fi
     fi
 done
 
@@ -141,19 +164,28 @@ for folder in "${MANIFEST_DIRS[@]}"; do
     manifest="${folder}/com.nofaff.silo.json"
     # a manifest that starts something else is not ours to remove
     if [ -f "${manifest}" ] && grep -qF "\"${HOST_LIB_DIR}/" "${manifest}"; then
-        rm -f "${manifest}"
+        rm -f "${manifest}" || kept=yes
     fi
 done
-rm -rf "${HOST_LIB_DIR}"
+rm -rf "${HOST_LIB_DIR}" || kept=yes
 update-desktop-database "${DESKTOP_DIR}" 2>/dev/null || true
 
 if [ "${delete_config}" = yes ]; then
-    rm -rf "${CONFIG_DIR}"
-    echo "Config deleted."
+    if rm -rf "${CONFIG_DIR}"; then
+        echo "Config deleted."
+    else
+        kept=yes
+    fi
 fi
 
 if [ -n "${left}" ]; then
     echo "Silo's program, ${left}, could not be removed."
     exit 1
 fi
+if [ "${kept}" = yes ]; then
+    exit 1
+fi
 echo "Silo uninstalled."
+if [ "${unchanged}" = yes ]; then
+    exit 1
+fi

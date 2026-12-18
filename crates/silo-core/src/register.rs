@@ -376,34 +376,46 @@ fn strip_desktop_from_mimeapps(contents: &str, desktop_filename: &str) -> String
     cleaned + "\n"
 }
 
+/// A mimeapps.list that names Silo and could not be changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListLeft {
+    /// The list where Silo looked for it.
+    pub path: PathBuf,
+    /// The file it leads to, when the list is a link.
+    pub target: Option<PathBuf>,
+}
+
 /// Removes all references to Silo from mimeapps.list files so it doesn't
-/// linger as a registered handler after uninstall.
-fn clean_mimeapps_list(data_dirs: &[PathBuf]) {
+/// linger as a registered handler after uninstall. Returns the lists that
+/// name Silo and could not be changed.
+fn clean_mimeapps_list(data_dirs: &[PathBuf]) -> Vec<ListLeft> {
     let paths = dirs::config_dir()
         .into_iter()
         .map(|d| d.join("mimeapps.list"))
         .chain(data_dirs.iter().map(|d| d.join("applications/mimeapps.list")));
 
-    for path in paths {
-        clean_mimeapps_file(&path);
-    }
+    paths.filter_map(|path| clean_mimeapps_file(&path)).collect()
 }
 
-/// A file that does not name Silo is left alone. A link is written through, so
-/// that a list kept elsewhere stays linked.
-fn clean_mimeapps_file(path: &std::path::Path) {
-    let Ok(path) = std::fs::canonicalize(path) else {
-        return;
-    };
-    if let Ok(contents) = std::fs::read_to_string(&path)
-        && contents.contains(DESKTOP_FILENAME)
-    {
-        let cleaned = strip_desktop_from_mimeapps(&contents, DESKTOP_FILENAME);
-        let tmp = path.with_extension("list.tmp");
-        if std::fs::write(&tmp, &cleaned).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+/// A file that does not name Silo is left alone, and so is one that can't be
+/// read, as nothing is known of what it names. A link is written through, so
+/// that a list kept elsewhere stays linked. Returns the list when it names Silo
+/// and could not be changed, as one linked into a read-only folder can't.
+fn clean_mimeapps_file(path: &std::path::Path) -> Option<ListLeft> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let contents = std::fs::read_to_string(&real).ok()?;
+    if !contents.contains(DESKTOP_FILENAME) {
+        return None;
     }
+    let cleaned = strip_desktop_from_mimeapps(&contents, DESKTOP_FILENAME);
+    let tmp = real.with_extension("list.tmp");
+    let changed = std::fs::write(&tmp, &cleaned).and_then(|()| std::fs::rename(&tmp, &real));
+    if changed.is_ok() {
+        return None;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let is_link = path.symlink_metadata().is_ok_and(|m| m.is_symlink());
+    Some(ListLeft { path: path.to_path_buf(), target: is_link.then_some(real) })
 }
 
 fn refresh_database(tool: &str, applications: &std::path::Path, seconds: u32) {
@@ -413,7 +425,8 @@ fn refresh_database(tool: &str, applications: &std::path::Path, seconds: u32) {
 /// Removes the desktop file, the icon and Silo's lines in mimeapps.list, from
 /// the data folder Silo writes to and from ~/.local/share, where install.sh
 /// writes.
-pub(crate) fn remove_registration() {
+/// Returns the lists that name Silo and could not be changed.
+pub(crate) fn remove_registration() -> Vec<ListLeft> {
     let mut data_dirs: Vec<PathBuf> = dirs::data_dir().into_iter().collect();
     if let Some(home) = dirs::home_dir() {
         let usual = home.join(".local/share");
@@ -428,7 +441,7 @@ pub(crate) fn remove_registration() {
         }
         let _ = std::fs::remove_file(data.join("icons/hicolor/128x128/apps/com.nofaff.Silo.png"));
     }
-    clean_mimeapps_list(&data_dirs);
+    clean_mimeapps_list(&data_dirs)
 }
 
 #[cfg(test)]
@@ -496,6 +509,45 @@ mod tests {
         std::fs::write(&other, "no newline at the end").unwrap();
         clean_mimeapps_file(&other);
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "no newline at the end");
+    }
+
+    /// Makes `folder` writable or not.
+    fn writable(folder: &std::path::Path, yes: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if yes { 0o755 } else { 0o555 };
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_list_that_names_silo_and_cannot_be_written_is_reported() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("read-only");
+        std::fs::create_dir(&folder).unwrap();
+        let names = "[Default Applications]\nx-scheme-handler/https=com.nofaff.Silo.desktop;\n";
+        let held = folder.join("mimeapps.list");
+        let other = folder.join("other.list");
+        std::fs::write(&held, names).unwrap();
+        std::fs::write(&other, "[Default Applications]\nx-scheme-handler/https=a.desktop;\n").unwrap();
+        let link = parent.path().join("mimeapps.list");
+        std::os::unix::fs::symlink(&held, &link).unwrap();
+        writable(&folder, false);
+        if std::fs::write(folder.join("probe"), "").is_ok() {
+            writable(&folder, true);
+            eprintln!("skipped: this process can write in a read-only folder, as root can");
+            return;
+        }
+
+        let plain = clean_mimeapps_file(&held);
+        let linked = clean_mimeapps_file(&link);
+        let unnamed = clean_mimeapps_file(&other);
+        writable(&folder, true);
+
+        assert_eq!(plain, Some(ListLeft { path: held.clone(), target: None }));
+        assert_eq!(linked, Some(ListLeft { path: link, target: std::fs::canonicalize(&held).ok() }));
+        assert_eq!(unnamed, None, "a list that does not name Silo has nothing to change");
+        assert_eq!(std::fs::read_to_string(&held).unwrap(), names);
+        let names: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "a copy was left: {names:?}");
     }
 
     #[test]
