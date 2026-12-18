@@ -7,3 +7,4 @@ edition = "2024"
 silo-core = { path = "../silo-core" }
 gtk = { version = "0.11", package = "gtk4", features = ["v4_12"] }
 adw = { version = "0.9", package = "libadwaita", features = ["v1_5"] }
+libc = "0.2"

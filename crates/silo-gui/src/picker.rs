@@ -3,7 +3,7 @@ use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config};
 use silo_core::rule::{Gone, Route};
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
+use std::ffi::{CStr, OsString, c_char, c_int, c_ulong, c_void};
 use std::rc::Rc;
 
 static CSS_INIT: std::sync::Once = std::sync::Once::new();
@@ -66,12 +66,298 @@ fn gnome_focus_mode() -> Option<String> {
 
 /// The `kwinrc` files there are, the person's own first.
 fn kwinrc_files() -> Vec<String> {
+    config_files("kwinrc")
+}
+
+/// The texts of the files at `name` in the config folders, the person's own
+/// first, then the system's.
+fn config_files(name: &str) -> Vec<String> {
     let system = std::env::var("XDG_CONFIG_DIRS").ok().filter(|dirs| !dirs.is_empty());
     let system = system.as_deref().unwrap_or("/etc/xdg").split(':');
     std::iter::once(gtk::glib::user_config_dir())
         .chain(system.filter(|dir| dir.starts_with('/')).map(std::path::PathBuf::from))
-        .filter_map(|dir| std::fs::read_to_string(dir.join("kwinrc")).ok())
+        .filter_map(|dir| std::fs::read_to_string(dir.join(name)).ok())
         .collect()
+}
+
+/// Which of GTK's two signs says whether the picker has focus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FocusSign {
+    /// The toplevel's FOCUSED state. A resize drag on Wayland leaves it set.
+    Focused,
+    /// The window's is-active property, with the window manager's active
+    /// window to tell a grab from a move of focus (see `close_when_left`).
+    IsActive,
+}
+
+impl FocusSign {
+    /// The sign for `window`'s display.
+    fn of(window: &adw::ApplicationWindow) -> Self {
+        let display = WidgetExt::display(window);
+        let Some(x11) = X11::of(&display) else {
+            return FocusSign::Focused;
+        };
+        focus_sign(x11.supports_focused_hint(), &x11.window_manager_name(), || {
+            let dirs = std::iter::once(gtk::glib::user_config_dir())
+                .chain(gtk::glib::system_config_dirs())
+                .collect::<Vec<_>>();
+            openbox_rc(
+                x11.root_text("_OB_CONFIG_FILE"),
+                |path| std::fs::read_to_string(path).ok(),
+                &dirs,
+            )
+        })
+    }
+
+    fn has_focus(self, window: &impl IsA<gtk::Window>) -> bool {
+        let window = window.upcast_ref::<gtk::Window>();
+        match self {
+            FocusSign::Focused => window
+                .surface()
+                .and_downcast::<gtk::gdk::Toplevel>()
+                .is_some_and(|t| t.state().contains(gtk::gdk::ToplevelState::FOCUSED)),
+            FocusSign::IsActive => window.is_active(),
+        }
+    }
+}
+
+/// The sign to read on a window manager called `wm_name`, which supports
+/// `_NET_WM_STATE_FOCUSED` or not. `openbox_rc` gives the text of the
+/// settings file Openbox is using, where that is known.
+///
+/// GTK on X11 takes FOCUSED from that hint, and where the window manager does
+/// not support it GTK keeps FOCUSED set for good, so the picker would never
+/// close. is-active follows focus there instead. It is read only where focus
+/// is known not to follow the mouse: anywhere else the picker would close as
+/// the pointer left it, and losing the link is worse than a picker that waits
+/// for Escape.
+fn focus_sign(
+    supports_focused_hint: bool,
+    wm_name: &str,
+    openbox_rc: impl FnOnce() -> Option<String>,
+) -> FocusSign {
+    if supports_focused_hint || wm_name != "Openbox" {
+        return FocusSign::Focused;
+    }
+    match openbox_rc() {
+        Some(rc) if !openbox_follows_mouse(&rc) => FocusSign::IsActive,
+        _ => FocusSign::Focused,
+    }
+}
+
+/// The text of the settings file Openbox is using. Openbox names a file it
+/// was started with (`--config-file`, as LXDE does) in `_OB_CONFIG_FILE`, given
+/// here as `named`. Otherwise it takes the first `openbox/rc.xml` in `dirs`,
+/// the config folders in order, passing over one that is not an Openbox
+/// settings file. None where that file can't be read.
+fn openbox_rc(
+    named: Option<String>,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+    dirs: &[std::path::PathBuf],
+) -> Option<String> {
+    let is_openbox = |text: &String| text.contains("<openbox_config");
+    match named {
+        // a relative path is relative to where Openbox was started
+        Some(path) => {
+            let path = std::path::Path::new(&path);
+            path.is_absolute().then(|| read(path)).flatten().filter(is_openbox)
+        }
+        None => dirs
+            .iter()
+            .find_map(|dir| read(&dir.join("openbox/rc.xml")).filter(is_openbox)),
+    }
+}
+
+/// Whether an Openbox settings file has focus follow the mouse. Openbox reads
+/// `<focus><followMouse>` as true when it says yes, true or on, in any case;
+/// without it, focus is given by a click.
+fn openbox_follows_mouse(rc: &str) -> bool {
+    let mut text = String::with_capacity(rc.len());
+    let mut rest = rc;
+    while let Some(start) = rest.find("<!--") {
+        text.push_str(&rest[..start]);
+        rest = rest[start..].find("-->").map_or("", |end| &rest[start + end + 3..]);
+    }
+    text.push_str(rest);
+    let value = (|| {
+        let focus = text.split_once("<focus>")?.1.split_once("</focus>")?.0;
+        Some(focus.split_once("<followMouse>")?.1.split_once("</followMouse>")?.0.trim())
+    })();
+    value.is_some_and(|v| ["yes", "true", "on"].iter().any(|t| v.eq_ignore_ascii_case(t)))
+}
+
+/// What Silo asks the X server and window manager, through GTK's X11 backend
+/// and libX11.
+///
+/// Their functions are looked up when Silo runs rather than linked: a GTK
+/// built without X11 does not have them, and a linked function that is missing
+/// stops Silo from starting at all. On an X11 display they are there, since
+/// GTK's X11 backend is in use and links libX11. A function not found makes
+/// the answer unknown.
+struct X11 {
+    display: gtk::gdk::Display,
+    xdisplay: *mut c_void,
+    screen: *mut c_void,
+}
+
+const XA_WINDOW: c_ulong = 33;
+
+impl X11 {
+    /// None unless `display` is X11.
+    fn of(display: &gtk::gdk::Display) -> Option<Self> {
+        use gtk::glib::object::ObjectType;
+        type Of = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+        if display.type_().name() != "GdkX11Display" {
+            return None;
+        }
+        let get_xdisplay: Of = Self::find(c"gdk_x11_display_get_xdisplay")?;
+        let get_screen: Of = Self::find(c"gdk_x11_display_get_screen")?;
+        // SAFETY: both take the GdkX11Display `display` is
+        let (xdisplay, screen) = unsafe {
+            let ptr = display.as_ptr().cast();
+            (get_xdisplay(ptr), get_screen(ptr))
+        };
+        (!xdisplay.is_null() && !screen.is_null()).then(|| X11 {
+            display: display.clone(),
+            xdisplay,
+            screen,
+        })
+    }
+
+    /// The function called `name`, as type `F`, which must be the type of a C
+    /// function pointer matching its declaration.
+    fn find<F: Copy>(name: &CStr) -> Option<F> {
+        // SAFETY: dlsym with RTLD_DEFAULT only looks a name up in the
+        // libraries already loaded
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        if found.is_null() || std::mem::size_of::<F>() != std::mem::size_of_val(&found) {
+            return None;
+        }
+        // SAFETY: F is a function pointer type, the size of a pointer
+        Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&found) })
+    }
+
+    fn supports_focused_hint(&self) -> bool {
+        type Supports = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+        let Some(supports) = Self::find::<Supports>(c"gdk_x11_screen_supports_net_wm_hint") else {
+            // unknown: FOCUSED, which never closes the picker wrongly
+            return true;
+        };
+        // SAFETY: a GdkX11Screen and a NUL-terminated name
+        unsafe { supports(self.screen, c"_NET_WM_STATE_FOCUSED".as_ptr()) != 0 }
+    }
+
+    fn window_manager_name(&self) -> String {
+        type Name = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+        let Some(name) = Self::find::<Name>(c"gdk_x11_screen_get_window_manager_name") else {
+            return String::new();
+        };
+        // SAFETY: a GdkX11Screen; the name belongs to GTK and is copied at once
+        unsafe {
+            let name = name(self.screen);
+            if name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(name).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    /// The X window of `surface`.
+    fn xid(&self, surface: &gtk::gdk::Surface) -> Option<c_ulong> {
+        use gtk::glib::object::ObjectType;
+        type Xid = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+        if surface.display() != self.display {
+            return None;
+        }
+        let xid = Self::find::<Xid>(c"gdk_x11_surface_get_xid")?;
+        // SAFETY: a surface of this GdkX11Display is a GdkX11Surface
+        Some(unsafe { xid(surface.as_ptr().cast()) }).filter(|&id| id != 0)
+    }
+
+    /// The window the window manager has made active, 0 for none.
+    fn active_window(&self) -> Option<c_ulong> {
+        let (kind, format, data) = self.root_property("_NET_ACTIVE_WINDOW")?;
+        let one = data.len() == std::mem::size_of::<c_ulong>();
+        if kind != XA_WINDOW || format != 32 || !one {
+            return None;
+        }
+        Some(c_ulong::from_ne_bytes(data.try_into().ok()?))
+    }
+
+    /// A text property of the root window.
+    fn root_text(&self, name: &str) -> Option<String> {
+        let (_, format, data) = self.root_property(name)?;
+        (format == 8).then(|| String::from_utf8(data).ok()).flatten()
+    }
+
+    /// The type, format and bytes of the root window's property `name`. A
+    /// format 32 property comes as one C long for each item.
+    fn root_property(&self, name: &str) -> Option<(c_ulong, c_int, Vec<u8>)> {
+        use std::ffi::{c_long, c_uchar};
+        type InternAtom = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+        type RootWindow = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+        type GetProperty = unsafe extern "C" fn(
+            *mut c_void,
+            c_ulong,
+            c_ulong,
+            c_long,
+            c_long,
+            c_int,
+            c_ulong,
+            *mut c_ulong,
+            *mut c_int,
+            *mut c_ulong,
+            *mut c_ulong,
+            *mut *mut c_uchar,
+        ) -> c_int;
+        type Free = unsafe extern "C" fn(*mut c_void) -> c_int;
+        let intern_atom = Self::find::<InternAtom>(c"XInternAtom")?;
+        let root_window = Self::find::<RootWindow>(c"XDefaultRootWindow")?;
+        let get_property = Self::find::<GetProperty>(c"XGetWindowProperty")?;
+        let free = Self::find::<Free>(c"XFree")?;
+        let name = std::ffi::CString::new(name).ok()?;
+        // SAFETY: each is the libX11 function of that name, called as declared
+        // in X11/Xlib.h on the display GTK opened. The data XGetWindowProperty
+        // gives is copied, then freed with XFree on every path.
+        unsafe {
+            // only_if_exists: a property never set has no atom
+            let atom = intern_atom(self.xdisplay, name.as_ptr(), 1);
+            if atom == 0 {
+                return None;
+            }
+            let (mut kind, mut format, mut items, mut after) = (0, 0, 0, 0);
+            let mut data: *mut c_uchar = std::ptr::null_mut();
+            // AnyPropertyType, up to 4096 longs
+            let status = get_property(
+                self.xdisplay,
+                root_window(self.xdisplay),
+                atom,
+                0,
+                4096,
+                0,
+                0,
+                &mut kind,
+                &mut format,
+                &mut items,
+                &mut after,
+                &mut data,
+            );
+            if data.is_null() {
+                return None;
+            }
+            let unit = match format {
+                8 => 1,
+                16 => std::mem::size_of::<std::ffi::c_short>(),
+                32 => std::mem::size_of::<c_long>(),
+                _ => 0,
+            };
+            let bytes = (status == 0 && kind != 0 && unit != 0)
+                .then(|| std::slice::from_raw_parts(data, items as usize * unit).to_vec());
+            free(data.cast());
+            Some((kind, format, bytes?))
+        }
+    }
 }
 
 fn load_picker_css() {
@@ -370,49 +656,116 @@ pub fn show(
     window.set_modal(true);
     window.present();
 
-    stay_for_settings(app, &window, &close_on_focus_loss);
+    let sign = FocusSign::of(&window);
+    stay_for_settings(app, &window, &close_on_focus_loss, sign);
 
-    // Close when another window takes focus. This watches the toplevel's
-    // FOCUSED state rather than the window's is-active property: dragging
-    // a resize edge clears is-active for the length of the drag while the
-    // toplevel keeps FOCUSED, so is-active would close the picker the
-    // moment its edge is grabbed. Not done where focus follows the mouse: the
-    // picker would close as soon as the pointer left it.
+    // Close when another window takes focus. This reads the toplevel's
+    // FOCUSED state rather than the window's is-active property wherever
+    // FOCUSED follows focus (see focus_sign): dragging a resize edge on
+    // Wayland clears is-active for the length of the drag while the toplevel
+    // keeps FOCUSED, so is-active would close the picker the moment its edge
+    // is grabbed. Not done where focus follows the mouse: the picker would
+    // close as soon as the pointer left it.
     if !focus_follows_mouse(|name| std::env::var_os(name), gnome_focus_mode, kwinrc_files)
         && let Some(toplevel) = window
             .surface()
             .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
     {
-        let window_for_focus = window.clone();
+        let window_for_focus = window.downgrade();
         let state = close_on_focus_loss.clone();
-        let closing = Rc::new(std::cell::Cell::new(false));
-        toplevel.connect_notify_local(Some("state"), move |toplevel, _| {
-            let focused = toplevel
-                .state()
-                .contains(gtk::gdk::ToplevelState::FOCUSED);
-            if state.borrow_mut().focus(focused) && !closing.replace(true) {
-                // GTK emits this change from inside its handling of the
-                // compositor's configure event and keeps using the window's
-                // surface once the handler returns. Closing the window here
-                // destroys that surface under GTK and Silo crashes, so the
-                // close waits until GTK has finished, and happens only if the
-                // window still has no focus by then.
-                let window = window_for_focus.clone();
-                let toplevel = toplevel.clone();
-                let closing = closing.clone();
-                let state = state.clone();
-                gtk::glib::idle_add_local_once(move || {
-                    closing.set(false);
-                    let focused = toplevel.state().contains(gtk::gdk::ToplevelState::FOCUSED);
-                    if state.borrow_mut().focus(focused) {
-                        window.close();
-                    }
+        let closing = Rc::new(Cell::new(false));
+        let changed = Rc::new(move || {
+            let Some(window) = window_for_focus.upgrade() else {
+                return;
+            };
+            if state.borrow_mut().focus(sign.has_focus(&window)) && !closing.replace(true) {
+                // GTK emits the FOCUSED change from inside its handling of
+                // the compositor's configure event and keeps using the
+                // window's surface once the handler returns. Closing the
+                // window here destroys that surface under GTK and Silo
+                // crashes, so the close waits until GTK has finished, and
+                // happens only if the window still has no focus by then.
+                let (window, state, closing) = (window.downgrade(), state.clone(), closing.clone());
+                gtk::glib::idle_add_local_once(move || match sign {
+                    FocusSign::Focused => close_without_focus(&window, &state, &closing, sign),
+                    FocusSign::IsActive => close_when_left(window, state, closing),
                 });
             }
         });
+        let on_state = changed.clone();
+        toplevel.connect_notify_local(Some("state"), move |_, _| on_state());
+        window.connect_is_active_notify(move |_| changed());
     }
 
     window
+}
+
+/// Closes the picker if it still has no focus.
+fn close_without_focus(
+    window: &gtk::glib::WeakRef<adw::ApplicationWindow>,
+    state: &Rc<RefCell<CloseOnFocusLoss>>,
+    closing: &Cell<bool>,
+    sign: FocusSign,
+) {
+    closing.set(false);
+    if let Some(window) = window.upgrade().filter(|w| w.is_visible())
+        && state.borrow_mut().focus(sign.has_focus(&window))
+    {
+        window.close();
+    }
+}
+
+/// Closes the picker, read by is-active, once the window manager has made
+/// another window active, or none.
+///
+/// is-active also falls while the window manager holds the keyboard without
+/// moving focus: while the person drags the picker by its header or edges,
+/// cycles through windows with Alt+Tab, or has a window menu open. The window
+/// manager's active window stays the picker then, so it is asked, and asked
+/// again while the picker has no focus, since the focus that comes back or
+/// leaves as the grab ends may bring no further change of is-active. Where it
+/// can't be asked the picker stays.
+fn close_when_left(
+    window: gtk::glib::WeakRef<adw::ApplicationWindow>,
+    state: Rc<RefCell<CloseOnFocusLoss>>,
+    closing: Rc<Cell<bool>>,
+) {
+    // true when it is settled, closed or not
+    let settled = move || {
+        let Some(picker) = window.upgrade().filter(|w| w.is_visible()) else {
+            return true;
+        };
+        if FocusSign::IsActive.has_focus(&picker) {
+            closing.set(false);
+            return true;
+        }
+        let display = WidgetExt::display(&picker);
+        let x11 = X11::of(&display);
+        let left = x11.as_ref().and_then(|x11| {
+            let picker = x11.xid(&picker.surface()?)?;
+            Some(x11.active_window()? != picker)
+        });
+        match left {
+            Some(true) => {
+                close_without_focus(&window, &state, &closing, FocusSign::IsActive);
+                true
+            }
+            Some(false) => false,
+            None => {
+                closing.set(false);
+                true
+            }
+        }
+    };
+    if !settled() {
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            if settled() {
+                gtk::glib::ControlFlow::Break
+            } else {
+                gtk::glib::ControlFlow::Continue
+            }
+        });
+    }
 }
 
 /// The line that says a saved browser for this link was not found, with a
@@ -801,12 +1154,13 @@ fn stay_for_settings(
     app: &adw::Application,
     picker: &adw::ApplicationWindow,
     state: &Rc<RefCell<CloseOnFocusLoss>>,
+    sign: FocusSign,
 ) {
     let watch = {
         let (picker, state) = (picker.downgrade(), state.clone());
         move |app: &adw::Application, window: &gtk::Window| {
             if window.is::<adw::PreferencesWindow>() {
-                watch_settings(app, &picker, &state, window);
+                watch_settings(app, &picker, &state, sign, window);
             }
         }
     };
@@ -829,6 +1183,7 @@ fn watch_settings(
     app: &adw::Application,
     picker: &gtk::glib::WeakRef<adw::ApplicationWindow>,
     state: &Rc<RefCell<CloseOnFocusLoss>>,
+    sign: FocusSign,
     settings: &gtk::Window,
 ) {
     state.borrow_mut().settings_opened();
@@ -862,11 +1217,7 @@ fn watch_settings(
             };
             // Settings is sometimes replaced by a new window
             let any_left = app.windows().iter().any(|w| w.is::<adw::PreferencesWindow>());
-            let focused = picker
-                .surface()
-                .and_downcast::<gtk::gdk::Toplevel>()
-                .is_some_and(|t| t.state().contains(gtk::gdk::ToplevelState::FOCUSED));
-            if state.borrow_mut().settings_gone(any_left, focused) {
+            if state.borrow_mut().settings_gone(any_left, sign.has_focus(&picker)) {
                 picker.present();
             }
         });
@@ -936,6 +1287,107 @@ fn save_rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RC_CLICK: &str = "<openbox_config>\n<focus>\n  <focusNew>yes</focusNew>\n  \
+        <!-- <followMouse>yes</followMouse> -->\n  <followMouse>no</followMouse>\n</focus>\n\
+        </openbox_config>";
+    const RC_MOUSE: &str = "<openbox_config><focus><followMouse> True </followMouse></focus>\
+        </openbox_config>";
+
+    fn openbox(rc: Option<&str>) -> FocusSign {
+        focus_sign(false, "Openbox", || rc.map(str::to_string))
+    }
+
+    #[test]
+    fn openbox_with_click_to_focus_is_read_by_is_active() {
+        assert_eq!(openbox(Some(RC_CLICK)), FocusSign::IsActive);
+    }
+
+    #[test]
+    fn openbox_with_focus_following_the_mouse_keeps_focused() {
+        assert_eq!(openbox(Some(RC_MOUSE)), FocusSign::Focused);
+    }
+
+    #[test]
+    fn openbox_with_no_settings_file_found_keeps_focused() {
+        assert_eq!(openbox(None), FocusSign::Focused);
+    }
+
+    #[test]
+    fn openbox_with_no_followmouse_line_is_click_to_focus() {
+        let rc_without = "<openbox_config><focus><focusNew>yes</focusNew></focus></openbox_config>";
+        assert_eq!(openbox(Some(rc_without)), FocusSign::IsActive);
+        assert_eq!(openbox(Some("<openbox_config/>")), FocusSign::IsActive);
+    }
+
+    #[test]
+    fn other_window_managers_keep_focused() {
+        let rc = || Some(RC_CLICK.to_string());
+        assert_eq!(focus_sign(false, "Fluxbox", rc), FocusSign::Focused);
+        assert_eq!(focus_sign(true, "Xfwm4", rc), FocusSign::Focused);
+        // one that supports the hint is read by FOCUSED whatever it is called
+        assert_eq!(focus_sign(true, "Openbox", rc), FocusSign::Focused);
+    }
+
+    fn files<'a>(files: &'a [(&str, &str)]) -> impl Fn(&std::path::Path) -> Option<String> + 'a {
+        move |path| {
+            let path = path.to_str()?;
+            files.iter().find(|(p, _)| *p == path).map(|(_, text)| text.to_string())
+        }
+    }
+
+    fn dirs() -> Vec<std::path::PathBuf> {
+        ["/home/a/.config", "/etc/xdg/lxqt", "/etc/xdg"].map(std::path::PathBuf::from).to_vec()
+    }
+
+    #[test]
+    fn the_file_openbox_was_started_with_is_read() {
+        // LXDE starts Openbox with lxde-rc.xml
+        let on_disk = [
+            ("/home/a/.config/openbox/lxde-rc.xml", RC_MOUSE),
+            ("/home/a/.config/openbox/rc.xml", RC_CLICK),
+        ];
+        let named = Some("/home/a/.config/openbox/lxde-rc.xml".to_string());
+        assert_eq!(openbox_rc(named, files(&on_disk), &dirs()).as_deref(), Some(RC_MOUSE));
+    }
+
+    #[test]
+    fn a_named_file_that_cant_be_used_is_unknown() {
+        let on_disk = [("/home/a/.config/openbox/rc.xml", RC_CLICK), ("/home/a/x.xml", "<other/>")];
+        for named in ["/home/a/missing.xml", "/home/a/x.xml", "x.xml"] {
+            let rc = openbox_rc(Some(named.to_string()), files(&on_disk), &dirs());
+            assert_eq!(rc, None, "{named}");
+        }
+    }
+
+    #[test]
+    fn with_no_file_named_the_first_openbox_rc_xml_is_read() {
+        let on_disk = [
+            ("/home/a/.config/openbox/rc.xml", "<not openbox/>"),
+            ("/etc/xdg/lxqt/openbox/rc.xml", RC_MOUSE),
+            ("/etc/xdg/openbox/rc.xml", RC_CLICK),
+        ];
+        assert_eq!(openbox_rc(None, files(&on_disk), &dirs()).as_deref(), Some(RC_MOUSE));
+        assert_eq!(openbox_rc(None, files(&on_disk[2..]), &dirs()).as_deref(), Some(RC_CLICK));
+        assert_eq!(openbox_rc(None, files(&[]), &dirs()), None);
+    }
+
+    #[test]
+    fn followmouse_is_read_as_openbox_reads_it() {
+        for value in ["yes", "on", "TRUE", " Yes "] {
+            let text = format!("<focus><followMouse>{value}</followMouse></focus>");
+            assert!(openbox_follows_mouse(&text), "{value}");
+        }
+        for value in ["no", "off", "false", ""] {
+            let text = format!("<focus><followMouse>{value}</followMouse></focus>");
+            assert!(!openbox_follows_mouse(&text), "{value}");
+        }
+        // one outside the focus section is not the setting
+        assert!(!openbox_follows_mouse("<mouse><followMouse>yes</followMouse></mouse><focus/>"));
+        // nor is an unclosed comment's
+        assert!(!openbox_follows_mouse("<focus><!-- <followMouse>yes</followMouse></focus>"));
+    }
+
 
     #[test]
     fn the_picker_stays_while_a_settings_window_is_up() {

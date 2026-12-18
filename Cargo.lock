@@ -1030,6 +1030,7 @@ version = "1.4.0"
 dependencies = [
  "gtk4",
  "libadwaita",
+ "libc",
  "silo-core",
 ]
 
