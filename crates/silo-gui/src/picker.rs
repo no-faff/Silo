@@ -3,32 +3,335 @@ use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config};
 use silo_core::rule::{Gone, Route};
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, OsString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::rc::Rc;
 
 static CSS_INIT: std::sync::Once = std::sync::Once::new();
 
-/// Some desktops give focus to whatever window is under the mouse: Hyprland
-/// and Sway always, GNOME and KDE when the person turns it on. There, losing
-/// focus does not mean the picker was left behind. Hyprland and Sway each set
-/// their own variable in the session they run, and GNOME and KDE are named in
-/// `XDG_CURRENT_DESKTOP`. Each desktop's setting is read only where it is the
-/// one running.
-fn focus_follows_mouse(
-    var: impl Fn(&str) -> Option<OsString>,
-    gnome_focus_mode: impl Fn() -> Option<String>,
-    kwinrc: impl Fn() -> Vec<String>,
-) -> bool {
-    let tiling = ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"]
-        .iter()
-        .any(|name| var(name).is_some_and(|value| !value.is_empty()));
-    let current = var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let current = current.to_string_lossy();
-    let desktop_is = |name: &str| current.split(':').any(|part| part == name);
-    tiling
-        || desktop_is("GNOME")
-            && gnome_focus_mode().is_some_and(|mode| mode == "sloppy" || mode == "mouse")
-        || desktop_is("KDE") && kwin_follows_mouse(&kwinrc())
+/// GSettings schemas holding the `focus-mode` that Mutter, Metacity and the
+/// window managers built on them read: GNOME's, Cinnamon's for Muffin and
+/// MATE's for Marco.
+const GNOME_WM: &str = "org.gnome.desktop.wm.preferences";
+const CINNAMON_WM: &str = "org.cinnamon.desktop.wm.preferences";
+const MARCO: &str = "org.mate.Marco.general";
+
+/// The program that gives windows focus, found from the program itself:
+/// a desktop's name says nothing reliable about which one is running.
+#[derive(Debug)]
+enum Manager {
+    /// Mutter, Metacity or one built on them, with the schema it reads
+    FocusMode(&'static str),
+    KWin,
+    Xfwm4,
+    Cosmic(Peer),
+    Labwc(Peer),
+    /// Openbox, with the settings file it names on the root window
+    Openbox(Option<String>),
+    /// one whose setting Silo does not read
+    Unknown,
+}
+
+/// The process at the other end of Silo's Wayland connection.
+#[derive(Debug, Default)]
+struct Peer {
+    argv: Vec<String>,
+    /// None where it can't be read
+    cwd: Option<std::path::PathBuf>,
+    /// None where it can't be read
+    environ: Option<Vec<(String, String)>>,
+}
+
+impl Peer {
+    /// The value of `name` in the peer's environment, or in Silo's where the
+    /// peer's can't be read. None when it is empty.
+    fn var(&self, name: &str, silo: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let value = match &self.environ {
+            Some(vars) => vars.iter().find(|(key, _)| key == name).map(|(_, v)| v.clone()),
+            None => silo(name),
+        };
+        value.filter(|v| !v.is_empty())
+    }
+
+    /// The peer's own config folder, as the XDG base directory rules give it.
+    fn config_home(&self, silo: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+        let named = self.var("XDG_CONFIG_HOME", silo).map(std::path::PathBuf::from);
+        named
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| Some(std::path::Path::new(&self.var("HOME", silo)?).join(".config")))
+    }
+
+    /// The absolute folders listed in the peer's variable `name`, or in
+    /// `default` where it is not set.
+    fn dirs(
+        &self,
+        name: &str,
+        default: &str,
+        silo: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<std::path::PathBuf> {
+        let list = self.var(name, silo).unwrap_or_else(|| default.to_string());
+        list.split(':')
+            .filter(|dir| dir.starts_with('/'))
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+}
+
+/// The program found on Wayland, from the command line of the process that
+/// answers Silo's connection. That is the compositor itself, except under
+/// `kwin_wayland_wrapper`, which makes KWin's socket and starts it.
+fn manager_on_wayland(peer: Peer) -> Manager {
+    let program = peer.argv.first().map(std::path::Path::new);
+    match program.and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("") {
+        "gnome-shell" | "gala" => Manager::FocusMode(GNOME_WM),
+        "kwin_wayland" | "kwin_wayland_wrapper" => Manager::KWin,
+        "cosmic-comp" => Manager::Cosmic(peer),
+        "labwc" => Manager::Labwc(peer),
+        _ => Manager::Unknown,
+    }
+}
+
+/// The program found on X11, from the name the window manager publishes.
+/// `ob_config_file` gives the file Openbox names, where it does.
+fn manager_on_x11(name: &str, ob_config_file: impl FnOnce() -> Option<String>) -> Manager {
+    match name {
+        "GNOME Shell" | "Mutter" | "Metacity" | "Mutter(Gala)" | "Mutter(Budgie)" => {
+            Manager::FocusMode(GNOME_WM)
+        }
+        "Mutter (Muffin)" => Manager::FocusMode(CINNAMON_WM),
+        "Metacity (Marco)" => Manager::FocusMode(MARCO),
+        "KWin" => Manager::KWin,
+        "Xfwm4" => Manager::Xfwm4,
+        "Openbox" => Manager::Openbox(ob_config_file()),
+        _ => Manager::Unknown,
+    }
+}
+
+/// Where the decision reads what it needs.
+struct Readers<'a> {
+    /// a schema's `focus-mode`, None where the schema is not installed
+    focus_mode: &'a dyn Fn(&str) -> Option<String>,
+    read: &'a dyn Fn(&std::path::Path) -> Option<String>,
+    /// Silo's own environment
+    env: &'a dyn Fn(&str) -> Option<String>,
+    /// the texts of the `kwinrc` files, in the order KConfig reads them
+    kwinrc: &'a dyn Fn() -> Vec<String>,
+    /// Silo's config folders, the person's own first
+    config_dirs: &'a dyn Fn() -> Vec<std::path::PathBuf>,
+}
+
+/// Whether a loss of focus is to close the picker.
+#[derive(Debug, PartialEq)]
+enum Closes {
+    Yes,
+    No,
+    /// xfwm4's setting is asked of xfconf, which answers later
+    AskXfconf,
+}
+
+/// Whether the picker closes when it loses focus under `manager`. Only where
+/// the program's own setting says focus is given by a click: where focus
+/// follows the mouse, focus goes as the pointer leaves the picker, and
+/// closing there loses the link. Where the setting can't be read the picker
+/// stays, which costs a person with click focus an Escape and loses nothing.
+fn closes_on_focus_loss(manager: &Manager, readers: &Readers) -> Closes {
+    let yes = |closes: bool| if closes { Closes::Yes } else { Closes::No };
+    match manager {
+        Manager::FocusMode(schema) => yes((readers.focus_mode)(schema).as_deref() == Some("click")),
+        Manager::KWin => yes(!kwin_follows_mouse(&(readers.kwinrc)())),
+        Manager::Xfwm4 => Closes::AskXfconf,
+        Manager::Cosmic(peer) => {
+            let setting = cosmic_files(peer, readers.env).iter().find_map(|f| (readers.read)(f));
+            yes(setting.is_none_or(|text| text.trim() == "false"))
+        }
+        Manager::Labwc(peer) => {
+            let Some((files, merge)) = labwc_rc_files(peer, readers.env) else {
+                return Closes::No;
+            };
+            let mut texts = files.iter().filter_map(|f| (readers.read)(f));
+            let follows = if merge {
+                texts.find_map(|text| labwc_follows_mouse(&text))
+            } else {
+                texts.find(|text| !text.is_empty()).and_then(|text| labwc_follows_mouse(&text))
+            };
+            yes(follows != Some(true))
+        }
+        Manager::Openbox(named) => {
+            let rc = openbox_rc(named.clone(), readers.read, &(readers.config_dirs)());
+            yes(rc.is_some_and(|rc| !openbox_follows_mouse(&rc)))
+        }
+        Manager::Unknown => Closes::No,
+    }
+}
+
+/// What xfconf answered when asked for xfwm4's `/general/click_to_focus`.
+#[derive(Debug)]
+enum Xfconf {
+    /// the property is not set, and xfwm4 gives focus by a click
+    NotFound,
+    /// no answer, or one that is not a true or false
+    Other,
+}
+
+fn xfwm4_closes(answer: Result<bool, Xfconf>) -> bool {
+    matches!(answer, Ok(true) | Err(Xfconf::NotFound))
+}
+
+/// The files that may hold COSMIC's `focus_follows_cursor`, the one that
+/// counts first: the person's, then the system's defaults.
+fn cosmic_files(peer: &Peer, silo: &dyn Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+    const KEY: &str = "cosmic/com.system76.CosmicComp/v1/focus_follows_cursor";
+    peer.config_home(silo)
+        .into_iter()
+        .chain(peer.dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share", silo))
+        .map(|dir| dir.join(KEY))
+        .collect()
+}
+
+/// The `rc.xml` files labwc reads, as its command line and environment give
+/// them, the one whose setting counts first. True with them when labwc merges
+/// them, so that a file that does not set a value leaves it to the next. None
+/// where the file can't be known.
+fn labwc_rc_files(
+    peer: &Peer,
+    silo: &dyn Fn(&str) -> Option<String>,
+) -> Option<(Vec<std::path::PathBuf>, bool)> {
+    let (mut file, mut dir, mut merge) = (None, None, false);
+    let mut args = peer.argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (long, None),
+            };
+            match name {
+                "config" | "config-dir" | "startup" | "session" => {
+                    let value = value.or_else(|| args.next().cloned());
+                    match name {
+                        "config" => file = value,
+                        "config-dir" => dir = value,
+                        _ => {}
+                    }
+                }
+                "merge-config" => merge = true,
+                _ => {}
+            }
+        } else if let Some(shorts) = arg.strip_prefix('-') {
+            // options may share one dash, and one that takes a value takes
+            // the rest of the word or the next word
+            for (at, option) in shorts.char_indices() {
+                if matches!(option, 'c' | 'C' | 's' | 'S') {
+                    let rest = &shorts[at + 1..];
+                    let value =
+                        if rest.is_empty() { args.next().cloned() } else { Some(rest.to_string()) };
+                    match option {
+                        'c' => file = value,
+                        'C' => dir = value,
+                        _ => {}
+                    }
+                    break;
+                }
+                merge |= option == 'm';
+            }
+        }
+    }
+    // a relative path is relative to where labwc was started
+    let resolve = |path: String| {
+        let path = std::path::PathBuf::from(path);
+        if path.is_absolute() { Some(path) } else { Some(peer.cwd.as_ref()?.join(path)) }
+    };
+    if let Some(file) = file {
+        return Some((vec![resolve(file)?], false));
+    }
+    if let Some(dir) = dir {
+        return Some((vec![resolve(dir)?.join("rc.xml")], false));
+    }
+    let files = peer
+        .config_home(silo)
+        .into_iter()
+        .chain(peer.dirs("XDG_CONFIG_DIRS", "/etc/xdg", silo))
+        .map(|dir| dir.join("labwc/rc.xml"))
+        .collect();
+    Some((files, merge))
+}
+
+/// labwc's `followMouse` in a settings file, None where the file does not
+/// set it. labwc reads an attribute as a child element, so it may be written
+/// `<focus><followMouse>`, `<focus followMouse="">` or, on any element,
+/// `followMouse.focus=""`. Where it is set more than once, the last counts.
+/// A value labwc can't read leaves it as it was.
+fn labwc_follows_mouse(rc: &str) -> Option<bool> {
+    let text = without_comments(rc);
+    // each value with where it stands in the file
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('<') {
+        let rest = &text[at + 1..];
+        let tag = rest.split_once('>').map_or(rest, |(tag, _)| tag);
+        // a dotted attribute is read as the element path it names
+        if let Some(value) = attribute(tag, "followMouse.focus") {
+            found.push((at, value));
+        }
+        let Some(after) = tag.strip_prefix("focus") else { continue };
+        if !after.is_empty() && !after.starts_with(|c: char| c == '/' || c.is_whitespace()) {
+            continue;
+        }
+        if let Some(value) = attribute(after, "followMouse") {
+            found.push((at, value));
+        }
+        if tag.ends_with('/') || tag.len() == rest.len() {
+            continue;
+        }
+        let body = &rest[tag.len() + 1..];
+        let body = body.split_once("</focus>").map_or(body, |(body, _)| body);
+        let body_at = at + 1 + tag.len() + 1;
+        for (start, _) in body.match_indices("<followMouse>") {
+            let value = &body[start + "<followMouse>".len()..];
+            if let Some((value, _)) = value.split_once("</followMouse>") {
+                found.push((body_at + start, value));
+            }
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().rev().find_map(|(_, value)| labwc_bool(value))
+}
+
+/// A boolean as labwc reads one. Surrounding spaces are trimmed.
+fn labwc_bool(value: &str) -> Option<bool> {
+    let value = value.trim();
+    let is = |words: [&str; 3]| words.iter().any(|w| value.eq_ignore_ascii_case(w));
+    if is(["yes", "true", "on"]) || value == "1" {
+        Some(true)
+    } else if is(["no", "false", "off"]) || value == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The value of the attribute `name` in the text of a start tag.
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    tag.match_indices(name).find_map(|(at, _)| {
+        if !tag[..at].ends_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = tag[at + name.len()..].trim_start().strip_prefix('=')?.trim_start();
+        let quote = rest.chars().next().filter(|q| *q == '"' || *q == '\'')?;
+        Some(rest[1..].split_once(quote)?.0)
+    })
+}
+
+/// `xml` with its comments taken out.
+fn without_comments(xml: &str) -> String {
+    let mut text = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        text.push_str(&rest[..start]);
+        rest = rest[start..].find("-->").map_or("", |end| &rest[start + end + 3..]);
+    }
+    text.push_str(rest);
+    text
 }
 
 /// Whether KWin's focus policy is one that follows the mouse. `files` are the
@@ -53,12 +356,15 @@ fn kwin_follows_mouse(files: &[String]) -> bool {
     )
 }
 
-/// GNOME's focus setting, or None where its schema is not installed.
-fn gnome_focus_mode() -> Option<String> {
-    // asking for settings of a schema that is missing ends the program, so it
-    // is looked up first
-    let schema = gtk::gio::SettingsSchemaSource::default()?
-        .lookup("org.gnome.desktop.wm.preferences", true)?;
+/// `focus-mode` in the GSettings schema `schema`, or None where the schema is
+/// not installed.
+fn focus_mode(schema: &str) -> Option<String> {
+    // asking for settings of a schema or key that is missing ends the
+    // program, so both are looked up first
+    let schema = gtk::gio::SettingsSchemaSource::default()?.lookup(schema, true)?;
+    if !schema.has_key("focus-mode") {
+        return None;
+    }
     let settings =
         gtk::gio::Settings::new_full(&schema, None::<&gtk::gio::SettingsBackend>, None);
     Some(settings.string("focus-mode").to_string())
@@ -69,6 +375,13 @@ fn kwinrc_files() -> Vec<String> {
     config_files("kwinrc")
 }
 
+/// The text of the file at `path`, None where it can't be read. Bytes that are
+/// not UTF-8 are replaced rather than refused, as the programs whose settings
+/// these are read them all the same.
+fn read_text(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The texts of the files at `name` in the config folders, the person's own
 /// first, then the system's.
 fn config_files(name: &str) -> Vec<String> {
@@ -76,7 +389,7 @@ fn config_files(name: &str) -> Vec<String> {
     let system = system.as_deref().unwrap_or("/etc/xdg").split(':');
     std::iter::once(gtk::glib::user_config_dir())
         .chain(system.filter(|dir| dir.starts_with('/')).map(std::path::PathBuf::from))
-        .filter_map(|dir| std::fs::read_to_string(dir.join(name)).ok())
+        .filter_map(|dir| read_text(&dir.join(name)))
         .collect()
 }
 
@@ -91,22 +404,15 @@ enum FocusSign {
 }
 
 impl FocusSign {
-    /// The sign for `window`'s display.
-    fn of(window: &adw::ApplicationWindow) -> Self {
-        let display = WidgetExt::display(window);
-        let Some(x11) = X11::of(&display) else {
-            return FocusSign::Focused;
-        };
-        focus_sign(x11.supports_focused_hint(), &x11.window_manager_name(), || {
-            let dirs = std::iter::once(gtk::glib::user_config_dir())
-                .chain(gtk::glib::system_config_dirs())
-                .collect::<Vec<_>>();
-            openbox_rc(
-                x11.root_text("_OB_CONFIG_FILE"),
-                |path| std::fs::read_to_string(path).ok(),
-                &dirs,
-            )
-        })
+    /// Whether a loss of focus read by this sign closes the picker once GTK
+    /// is done with the change, or only once the window manager's active
+    /// window has moved, which is what tells a grab from a move of focus where
+    /// only is-active can be read.
+    fn closes_at_once(self) -> bool {
+        match self {
+            FocusSign::Focused => true,
+            FocusSign::IsActive => false,
+        }
     }
 
     fn has_focus(self, window: &impl IsA<gtk::Window>) -> bool {
@@ -121,28 +427,154 @@ impl FocusSign {
     }
 }
 
-/// The sign to read on a window manager called `wm_name`, which supports
-/// `_NET_WM_STATE_FOCUSED` or not. `openbox_rc` gives the text of the
-/// settings file Openbox is using, where that is known.
+/// How the picker is watched for a loss of focus that closes it.
+#[derive(Debug, PartialEq)]
+enum Watch {
+    Now(FocusSign),
+    /// once xfconf has answered that xfwm4 gives focus by a click
+    AfterXfconf(FocusSign),
+}
+
+impl Watch {
+    /// How `window` is watched, or None where a loss of focus is not to close
+    /// it. Read again at each picker, since the setting may have changed.
+    fn of(window: &adw::ApplicationWindow) -> Option<Watch> {
+        let display = WidgetExt::display(window);
+        let config_dirs = || {
+            std::iter::once(gtk::glib::user_config_dir())
+                .chain(gtk::glib::system_config_dirs())
+                .collect::<Vec<_>>()
+        };
+        let readers = Readers {
+            focus_mode: &focus_mode,
+            read: &read_text,
+            env: &|name| std::env::var(name).ok(),
+            kwinrc: &kwinrc_files,
+            config_dirs: &config_dirs,
+        };
+        match X11::of(&display) {
+            Some(x11) => {
+                let name = x11.window_manager_name();
+                let manager = manager_on_x11(&name, || x11.root_text("_OB_CONFIG_FILE"));
+                watch(closes_on_focus_loss(&manager, &readers), x11.supports_focused_hint())
+            }
+            None => {
+                let manager = wayland_peer(&display).map_or(Manager::Unknown, manager_on_wayland);
+                watch(closes_on_focus_loss(&manager, &readers), true)
+            }
+        }
+    }
+
+    fn sign(&self) -> FocusSign {
+        match *self {
+            Watch::Now(sign) | Watch::AfterXfconf(sign) => sign,
+        }
+    }
+}
+
+/// How the picker is watched where the decision is `closes`, on a display
+/// that supports `_NET_WM_STATE_FOCUSED` or not; Wayland always does.
 ///
 /// GTK on X11 takes FOCUSED from that hint, and where the window manager does
 /// not support it GTK keeps FOCUSED set for good, so the picker would never
-/// close. is-active follows focus there instead. It is read only where focus
-/// is known not to follow the mouse: anywhere else the picker would close as
-/// the pointer left it, and losing the link is worse than a picker that waits
-/// for Escape.
-fn focus_sign(
-    supports_focused_hint: bool,
-    wm_name: &str,
-    openbox_rc: impl FnOnce() -> Option<String>,
-) -> FocusSign {
-    if supports_focused_hint || wm_name != "Openbox" {
-        return FocusSign::Focused;
+/// close. is-active follows focus there instead.
+fn watch(closes: Closes, supports_focused_hint: bool) -> Option<Watch> {
+    let sign = if supports_focused_hint { FocusSign::Focused } else { FocusSign::IsActive };
+    match closes {
+        Closes::Yes => Some(Watch::Now(sign)),
+        Closes::AskXfconf => Some(Watch::AfterXfconf(sign)),
+        Closes::No => None,
     }
-    match openbox_rc() {
-        Some(rc) if !openbox_follows_mouse(&rc) => FocusSign::IsActive,
-        _ => FocusSign::Focused,
+}
+
+/// Asks xfconf for xfwm4's `/general/click_to_focus` and gives `answer` what
+/// it said. The picker is up meanwhile; no reply within half a second counts
+/// as none.
+fn ask_xfconf(answer: impl FnOnce(Result<bool, Xfconf>) + 'static) {
+    use gtk::gio;
+    use gtk::glib::Variant;
+    use gtk::glib::variant::{StaticVariantType, ToVariant};
+    gio::bus_get(gio::BusType::Session, None::<&gio::Cancellable>, move |bus| {
+        let Ok(bus) = bus else {
+            return answer(Err(Xfconf::Other));
+        };
+        bus.call(
+            Some("org.xfce.Xfconf"),
+            "/org/xfce/Xfconf",
+            "org.xfce.Xfconf",
+            "GetProperty",
+            Some(&("xfwm4", "/general/click_to_focus").to_variant()),
+            Some(&<(Variant,)>::static_variant_type()),
+            gio::DBusCallFlags::NONE,
+            500,
+            None::<&gio::Cancellable>,
+            move |reply| {
+                answer(match reply {
+                    Ok(reply) => {
+                        reply.child_value(0).as_variant().and_then(|v| v.get()).ok_or(Xfconf::Other)
+                    }
+                    Err(error)
+                        if gio::DBusError::remote_error(&error).as_deref()
+                            == Some("org.xfce.Xfconf.Error.PropertyNotFound") =>
+                    {
+                        Err(Xfconf::NotFound)
+                    }
+                    Err(_) => Err(Xfconf::Other),
+                })
+            },
+        );
+    });
+}
+
+/// The process that answers Silo's connection to `display`, where it is a
+/// Wayland display. None where it can't be found, as in a sandbox that hides
+/// other processes.
+///
+/// GTK's and libwayland's functions are looked up when Silo runs rather than
+/// linked, for the reason `X11` gives.
+fn wayland_peer(display: &gtk::gdk::Display) -> Option<Peer> {
+    use gtk::glib::object::ObjectType;
+    type WlDisplay = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type Fd = unsafe extern "C" fn(*mut c_void) -> c_int;
+    if display.type_().name() != "GdkWaylandDisplay" {
+        return None;
     }
+    let wl_display: WlDisplay = find_function(c"gdk_wayland_display_get_wl_display")?;
+    let fd_of: Fd = find_function(c"wl_display_get_fd")?;
+    // SAFETY: `display` is a GdkWaylandDisplay
+    let wl = unsafe { wl_display(display.as_ptr().cast()) };
+    if wl.is_null() {
+        return None;
+    }
+    // SAFETY: a wl_display
+    let fd = unsafe { fd_of(wl) };
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: fills `peer`, `size` bytes, with the credentials of the other
+    // end of the connection; the socket itself is left as it is
+    let read = unsafe {
+        let peer = (&raw mut peer).cast();
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, peer, &raw mut size)
+    };
+    // a process outside Silo's view is given as 0
+    if read != 0 || peer.pid <= 0 {
+        return None;
+    }
+    let proc = std::path::PathBuf::from(format!("/proc/{}", peer.pid));
+    let words = |bytes: Vec<u8>| {
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+        bytes.split(|&b| b == 0).map(|w| String::from_utf8_lossy(w).into_owned()).collect::<Vec<_>>()
+    };
+    // argv[0] names the program even through a wrapper script, where
+    // `/proc/PID/exe` names the wrapped file and `comm` is cut short
+    let argv = words(std::fs::read(proc.join("cmdline")).ok()?);
+    let environ = std::fs::read(proc.join("environ")).ok().map(|bytes| {
+        words(bytes)
+            .into_iter()
+            .filter_map(|pair| pair.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect()
+    });
+    Some(Peer { argv, cwd: std::fs::read_link(proc.join("cwd")).ok(), environ })
 }
 
 /// The text of the settings file Openbox is using. Openbox names a file it
@@ -172,18 +604,25 @@ fn openbox_rc(
 /// `<focus><followMouse>` as true when it says yes, true or on, in any case;
 /// without it, focus is given by a click.
 fn openbox_follows_mouse(rc: &str) -> bool {
-    let mut text = String::with_capacity(rc.len());
-    let mut rest = rc;
-    while let Some(start) = rest.find("<!--") {
-        text.push_str(&rest[..start]);
-        rest = rest[start..].find("-->").map_or("", |end| &rest[start + end + 3..]);
-    }
-    text.push_str(rest);
+    let text = without_comments(rc);
     let value = (|| {
         let focus = text.split_once("<focus>")?.1.split_once("</focus>")?.0;
         Some(focus.split_once("<followMouse>")?.1.split_once("</followMouse>")?.0.trim())
     })();
     value.is_some_and(|v| ["yes", "true", "on"].iter().any(|t| v.eq_ignore_ascii_case(t)))
+}
+
+/// The function called `name`, as type `F`, which must be the type
+/// of a C function pointer matching its declaration.
+fn find_function<F: Copy>(name: &CStr) -> Option<F> {
+    // SAFETY: dlsym with RTLD_DEFAULT only looks a name up in the
+    // libraries already loaded
+    let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    if found.is_null() || std::mem::size_of::<F>() != std::mem::size_of_val(&found) {
+        return None;
+    }
+    // SAFETY: F is a function pointer type, the size of a pointer
+    Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&found) })
 }
 
 /// What Silo asks the X server and window manager, through GTK's X11 backend
@@ -210,8 +649,8 @@ impl X11 {
         if display.type_().name() != "GdkX11Display" {
             return None;
         }
-        let get_xdisplay: Of = Self::find(c"gdk_x11_display_get_xdisplay")?;
-        let get_screen: Of = Self::find(c"gdk_x11_display_get_screen")?;
+        let get_xdisplay: Of = find_function(c"gdk_x11_display_get_xdisplay")?;
+        let get_screen: Of = find_function(c"gdk_x11_display_get_screen")?;
         // SAFETY: both take the GdkX11Display `display` is
         let (xdisplay, screen) = unsafe {
             let ptr = display.as_ptr().cast();
@@ -224,22 +663,9 @@ impl X11 {
         })
     }
 
-    /// The function called `name`, as type `F`, which must be the type of a C
-    /// function pointer matching its declaration.
-    fn find<F: Copy>(name: &CStr) -> Option<F> {
-        // SAFETY: dlsym with RTLD_DEFAULT only looks a name up in the
-        // libraries already loaded
-        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-        if found.is_null() || std::mem::size_of::<F>() != std::mem::size_of_val(&found) {
-            return None;
-        }
-        // SAFETY: F is a function pointer type, the size of a pointer
-        Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&found) })
-    }
-
     fn supports_focused_hint(&self) -> bool {
         type Supports = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
-        let Some(supports) = Self::find::<Supports>(c"gdk_x11_screen_supports_net_wm_hint") else {
+        let Some(supports) = find_function::<Supports>(c"gdk_x11_screen_supports_net_wm_hint") else {
             // unknown: FOCUSED, which never closes the picker wrongly
             return true;
         };
@@ -249,7 +675,7 @@ impl X11 {
 
     fn window_manager_name(&self) -> String {
         type Name = unsafe extern "C" fn(*mut c_void) -> *const c_char;
-        let Some(name) = Self::find::<Name>(c"gdk_x11_screen_get_window_manager_name") else {
+        let Some(name) = find_function::<Name>(c"gdk_x11_screen_get_window_manager_name") else {
             return String::new();
         };
         // SAFETY: a GdkX11Screen; the name belongs to GTK and is copied at once
@@ -270,7 +696,7 @@ impl X11 {
         if surface.display() != self.display {
             return None;
         }
-        let xid = Self::find::<Xid>(c"gdk_x11_surface_get_xid")?;
+        let xid = find_function::<Xid>(c"gdk_x11_surface_get_xid")?;
         // SAFETY: a surface of this GdkX11Display is a GdkX11Surface
         Some(unsafe { xid(surface.as_ptr().cast()) }).filter(|&id| id != 0)
     }
@@ -312,10 +738,10 @@ impl X11 {
             *mut *mut c_uchar,
         ) -> c_int;
         type Free = unsafe extern "C" fn(*mut c_void) -> c_int;
-        let intern_atom = Self::find::<InternAtom>(c"XInternAtom")?;
-        let root_window = Self::find::<RootWindow>(c"XDefaultRootWindow")?;
-        let get_property = Self::find::<GetProperty>(c"XGetWindowProperty")?;
-        let free = Self::find::<Free>(c"XFree")?;
+        let intern_atom = find_function::<InternAtom>(c"XInternAtom")?;
+        let root_window = find_function::<RootWindow>(c"XDefaultRootWindow")?;
+        let get_property = find_function::<GetProperty>(c"XGetWindowProperty")?;
+        let free = find_function::<Free>(c"XFree")?;
         let name = std::ffi::CString::new(name).ok()?;
         // SAFETY: each is the libX11 function of that name, called as declared
         // in X11/Xlib.h on the display GTK opened. The data XGetWindowProperty
@@ -656,29 +1082,35 @@ pub fn show(
     window.set_modal(true);
     window.present();
 
-    let sign = FocusSign::of(&window);
+    let watch = Watch::of(&window);
+    // with no watcher, what the sign reads is never used
+    let sign = watch.as_ref().map_or(FocusSign::Focused, Watch::sign);
     stay_for_settings(app, &window, &close_on_focus_loss, sign);
 
-    // Close when another window takes focus. This reads the toplevel's
-    // FOCUSED state rather than the window's is-active property wherever
-    // FOCUSED follows focus (see focus_sign): dragging a resize edge on
-    // Wayland clears is-active for the length of the drag while the toplevel
-    // keeps FOCUSED, so is-active would close the picker the moment its edge
-    // is grabbed. Not done where focus follows the mouse: the picker would
-    // close as soon as the pointer left it.
-    if !focus_follows_mouse(|name| std::env::var_os(name), gnome_focus_mode, kwinrc_files)
+    // Close when another window takes focus, where focus is given by a click
+    // (see closes_on_focus_loss). This reads the toplevel's FOCUSED state
+    // rather than the window's is-active property wherever FOCUSED follows
+    // focus (see watch): dragging a resize edge on Wayland clears is-active
+    // for the length of the drag while the toplevel keeps FOCUSED, so
+    // is-active would close the picker the moment its edge is grabbed.
+    if let Some(watch) = watch
         && let Some(toplevel) = window
             .surface()
             .and_then(|s| s.downcast::<gtk::gdk::Toplevel>().ok())
     {
+        let armed = Rc::new(Cell::new(matches!(watch, Watch::Now(_))));
         let window_for_focus = window.downgrade();
         let state = close_on_focus_loss.clone();
         let closing = Rc::new(Cell::new(false));
+        let armed_for_focus = armed.clone();
         let changed = Rc::new(move || {
             let Some(window) = window_for_focus.upgrade() else {
                 return;
             };
-            if state.borrow_mut().focus(sign.has_focus(&window)) && !closing.replace(true) {
+            // the focus is followed before the watcher is armed, so that it
+            // knows whether the picker has had focus
+            let lost = state.borrow_mut().focus(sign.has_focus(&window));
+            if lost && armed_for_focus.get() && !closing.replace(true) {
                 // GTK emits the FOCUSED change from inside its handling of
                 // the compositor's configure event and keeps using the
                 // window's surface once the handler returns. Closing the
@@ -686,15 +1118,28 @@ pub fn show(
                 // crashes, so the close waits until GTK has finished, and
                 // happens only if the window still has no focus by then.
                 let (window, state, closing) = (window.downgrade(), state.clone(), closing.clone());
-                gtk::glib::idle_add_local_once(move || match sign {
-                    FocusSign::Focused => close_without_focus(&window, &state, &closing, sign),
-                    FocusSign::IsActive => close_when_left(window, state, closing),
+                gtk::glib::idle_add_local_once(move || {
+                    if sign.closes_at_once() {
+                        close_without_focus(&window, &state, &closing, sign)
+                    } else {
+                        close_when_left(window, state, closing)
+                    }
                 });
             }
         });
         let on_state = changed.clone();
         toplevel.connect_notify_local(Some("state"), move |_, _| on_state());
-        window.connect_is_active_notify(move |_| changed());
+        let on_active = changed.clone();
+        window.connect_is_active_notify(move |_| on_active());
+        if let Watch::AfterXfconf(_) = watch {
+            // the picker may have lost focus while xfconf was asked
+            ask_xfconf(move |answer| {
+                if xfwm4_closes(answer) {
+                    armed.set(true);
+                    changed();
+                }
+            });
+        }
     }
 
     window
@@ -1294,39 +1739,112 @@ mod tests {
     const RC_MOUSE: &str = "<openbox_config><focus><followMouse> True </followMouse></focus>\
         </openbox_config>";
 
-    fn openbox(rc: Option<&str>) -> FocusSign {
-        focus_sign(false, "Openbox", || rc.map(str::to_string))
+    const RC_LINE_LESS: &str = "<openbox_config><focus><focusNew>yes</focusNew></focus></openbox_config>";
+
+    /// A made-up machine: GSettings, files, Silo's environment and `kwinrc`.
+    #[derive(Default)]
+    struct World {
+        modes: Vec<(&'static str, &'static str)>,
+        files: Vec<(String, String)>,
+        env: Vec<(&'static str, &'static str)>,
+        kwinrc: Vec<String>,
     }
+
+    impl World {
+        fn mode(mut self, schema: &'static str, mode: &'static str) -> Self {
+            self.modes.push((schema, mode));
+            self
+        }
+
+        fn file(mut self, path: &str, text: &str) -> Self {
+            self.files.push((path.to_string(), text.to_string()));
+            self
+        }
+
+        fn var(mut self, name: &'static str, value: &'static str) -> Self {
+            self.env.push((name, value));
+            self
+        }
+
+        fn kwinrc(mut self, text: &str) -> Self {
+            self.kwinrc.push(text.to_string());
+            self
+        }
+
+        fn closes(&self, manager: &Manager) -> Closes {
+            let focus_mode = |schema: &str| {
+                self.modes.iter().find(|(s, _)| *s == schema).map(|(_, m)| m.to_string())
+            };
+            let read = |path: &std::path::Path| {
+                let path = path.to_str()?;
+                self.files.iter().find(|(p, _)| p == path).map(|(_, text)| text.clone())
+            };
+            let env = |name: &str| self.env.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
+            let kwinrc = || self.kwinrc.clone();
+            let readers = Readers {
+                focus_mode: &focus_mode,
+                read: &read,
+                env: &env,
+                kwinrc: &kwinrc,
+                config_dirs: &dirs,
+            };
+            closes_on_focus_loss(manager, &readers)
+        }
+
+        fn on_wayland(&self, argv: &[&str]) -> Closes {
+            self.closes(&manager_on_wayland(peer(argv)))
+        }
+
+        fn on_x11(&self, name: &str) -> Closes {
+            self.closes(&manager_on_x11(name, || None))
+        }
+
+        /// How the picker is watched on X11 under `name`.
+        fn watched_on_x11(&self, name: &str, supports_focused_hint: bool) -> Option<Watch> {
+            watch(self.on_x11(name), supports_focused_hint)
+        }
+    }
+
+    /// A compositor started from `/w` with HOME `/home/a` and nothing else set.
+    fn peer(argv: &[&str]) -> Peer {
+        Peer {
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            cwd: Some("/w".into()),
+            environ: Some(vec![("HOME".to_string(), "/home/a".to_string())]),
+        }
+    }
+
+    const OPENBOX_RC: &str = "/home/a/.config/openbox/rc.xml";
 
     #[test]
     fn openbox_with_click_to_focus_is_read_by_is_active() {
-        assert_eq!(openbox(Some(RC_CLICK)), FocusSign::IsActive);
+        let world = World::default().file(OPENBOX_RC, RC_CLICK);
+        assert_eq!(world.watched_on_x11("Openbox", false), Some(Watch::Now(FocusSign::IsActive)));
     }
 
     #[test]
-    fn openbox_with_focus_following_the_mouse_keeps_focused() {
-        assert_eq!(openbox(Some(RC_MOUSE)), FocusSign::Focused);
+    fn openbox_with_focus_following_the_mouse_is_not_watched() {
+        let world = World::default().file(OPENBOX_RC, RC_MOUSE);
+        assert_eq!(world.watched_on_x11("Openbox", false), None);
     }
 
     #[test]
-    fn openbox_with_no_settings_file_found_keeps_focused() {
-        assert_eq!(openbox(None), FocusSign::Focused);
+    fn openbox_with_no_settings_file_found_is_not_watched() {
+        assert_eq!(World::default().watched_on_x11("Openbox", false), None);
     }
 
     #[test]
     fn openbox_with_no_followmouse_line_is_click_to_focus() {
-        let rc_without = "<openbox_config><focus><focusNew>yes</focusNew></focus></openbox_config>";
-        assert_eq!(openbox(Some(rc_without)), FocusSign::IsActive);
-        assert_eq!(openbox(Some("<openbox_config/>")), FocusSign::IsActive);
+        for rc in [RC_LINE_LESS, "<openbox_config/>"] {
+            let world = World::default().file(OPENBOX_RC, rc);
+            assert_eq!(world.watched_on_x11("Openbox", false), Some(Watch::Now(FocusSign::IsActive)));
+        }
     }
 
     #[test]
-    fn other_window_managers_keep_focused() {
-        let rc = || Some(RC_CLICK.to_string());
-        assert_eq!(focus_sign(false, "Fluxbox", rc), FocusSign::Focused);
-        assert_eq!(focus_sign(true, "Xfwm4", rc), FocusSign::Focused);
-        // one that supports the hint is read by FOCUSED whatever it is called
-        assert_eq!(focus_sign(true, "Openbox", rc), FocusSign::Focused);
+    fn a_window_manager_that_supports_the_hint_is_read_by_focused() {
+        let world = World::default().file(OPENBOX_RC, RC_CLICK);
+        assert_eq!(world.watched_on_x11("Openbox", true), Some(Watch::Now(FocusSign::Focused)));
     }
 
     fn files<'a>(files: &'a [(&str, &str)]) -> impl Fn(&std::path::Path) -> Option<String> + 'a {
@@ -1434,77 +1952,262 @@ mod tests {
         assert_eq!(row_of(&rows, &entry("c.desktop", None)), None);
     }
 
-    fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
-        move |name| {
-            pairs
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, v)| OsString::from(v))
-        }
-    }
-
-    /// Whether focus follows the mouse with these variables, GNOME setting and
-    /// `kwinrc` files.
-    fn follows(vars: &'static [(&'static str, &'static str)], gnome: Option<&str>, kwinrc: &[&str]) -> bool {
-        let gnome = gnome.map(String::from);
-        let kwinrc: Vec<String> = kwinrc.iter().map(|f| f.to_string()).collect();
-        focus_follows_mouse(env(vars), || gnome.clone(), || kwinrc.clone())
-    }
-
-    const GNOME: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "GNOME")];
-    const UBUNTU: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")];
-    const KDE: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "KDE")];
-
     fn windows(policy: &str) -> String {
         format!("[Windows]\nFocusPolicy={policy}\n")
     }
 
+    const KWIN_WRAPPER: &[&str] = &["/usr/bin/kwin_wayland_wrapper", "--xwayland"];
+
     #[test]
-    fn hyprland_and_sway_move_focus_with_the_mouse() {
-        assert!(follows(&[("HYPRLAND_INSTANCE_SIGNATURE", "abc_1")], None, &[]));
-        assert!(follows(&[("SWAYSOCK", "/run/user/1000/sway-ipc.sock")], None, &[]));
+    fn kwin_under_lxqt_follows_the_mouse() {
+        let world = World::default()
+            .var("XDG_CURRENT_DESKTOP", "LXQt")
+            .kwinrc(&windows("FocusFollowsMouse"));
+        assert_eq!(world.on_wayland(KWIN_WRAPPER), Closes::No);
     }
 
     #[test]
-    fn gnome_with_focus_following_the_mouse() {
-        for mode in ["sloppy", "mouse"] {
-            assert!(follows(GNOME, Some(mode), &[]), "{mode}");
-            assert!(follows(UBUNTU, Some(mode), &[]), "{mode}");
+    fn kwin_found_by_its_wrapper_or_itself() {
+        let click = World::default().kwinrc(&windows("ClickToFocus"));
+        let none = World::default();
+        for world in [&click, &none] {
+            assert_eq!(world.on_wayland(KWIN_WRAPPER), Closes::Yes);
+            assert_eq!(world.on_wayland(&["kwin_wayland", "--socket", "wayland-0"]), Closes::Yes);
+            assert_eq!(world.on_x11("KWin"), Closes::Yes);
         }
-        assert!(!follows(GNOME, Some("click"), &[]));
-        assert!(!follows(GNOME, None, &[]));
     }
 
     #[test]
-    fn kde_with_focus_following_the_mouse() {
+    fn kwin_with_focus_following_the_mouse() {
         for policy in ["FocusFollowsMouse", "FocusUnderMouse", "focusundermouse", "1", "2", "FocusStrictlyUnderMouse", "3"] {
-            assert!(follows(KDE, None, &[&windows(policy)]), "{policy}");
+            let world = World::default().kwinrc(&windows(policy));
+            assert_eq!(world.on_x11("KWin"), Closes::No, "{policy}");
         }
         for policy in ["ClickToFocus", "0"] {
-            assert!(!follows(KDE, None, &[&windows(policy)]), "{policy}");
+            let world = World::default().kwinrc(&windows(policy));
+            assert_eq!(world.on_x11("KWin"), Closes::Yes, "{policy}");
         }
-        assert!(!follows(KDE, None, &["[Windows]\n"]));
-        assert!(!follows(KDE, None, &["[Desktops]\nFocusPolicy=FocusFollowsMouse\n"]));
+        assert_eq!(World::default().kwinrc("[Windows]\n").on_x11("KWin"), Closes::Yes);
+        let elsewhere = World::default().kwinrc("[Desktops]\nFocusPolicy=FocusFollowsMouse\n");
+        assert_eq!(elsewhere.on_x11("KWin"), Closes::Yes);
     }
 
     #[test]
     fn the_persons_kwinrc_counts_over_the_systems() {
         let (own, system) = (windows("ClickToFocus"), windows("FocusFollowsMouse"));
-        assert!(!follows(KDE, None, &[&own, &system]));
-        assert!(follows(KDE, None, &["[Windows]\n", &system]));
+        assert_eq!(World::default().kwinrc(&own).kwinrc(&system).on_x11("KWin"), Closes::Yes);
+        assert_eq!(World::default().kwinrc("[Windows]\n").kwinrc(&system).on_x11("KWin"), Closes::No);
+    }
+
+    const LABWC: &[&str] = &["labwc"];
+    const LABWC_RC: &str = "/home/a/.config/labwc/rc.xml";
+
+    fn labwc_rc(follow: &str) -> String {
+        format!("<labwc_config><focus><followMouse>{follow}</followMouse></focus></labwc_config>")
     }
 
     #[test]
-    fn one_desktops_setting_is_not_read_on_another() {
-        assert!(!follows(KDE, Some("sloppy"), &[]));
-        assert!(!follows(GNOME, None, &[&windows("FocusFollowsMouse")]));
+    fn labwc_follows_the_mouse() {
+        for value in ["yes", "True", "on", "1", " yes "] {
+            let world = World::default().file(LABWC_RC, &labwc_rc(value));
+            assert_eq!(world.on_wayland(LABWC), Closes::No, "{value}");
+        }
+        let attribute = "<labwc_config><focus followMouse=\"yes\" /></labwc_config>";
+        assert_eq!(World::default().file(LABWC_RC, attribute).on_wayland(LABWC), Closes::No);
+        let dotted = "<labwc_config followMouse.focus='yes'></labwc_config>";
+        assert_eq!(World::default().file(LABWC_RC, dotted).on_wayland(LABWC), Closes::No);
+        for value in ["no", "off", "0", "maybe"] {
+            let world = World::default().file(LABWC_RC, &labwc_rc(value));
+            assert_eq!(world.on_wayland(LABWC), Closes::Yes, "{value}");
+        }
+        let without = "<labwc_config><focus><followMouseRequiresMovement>yes\
+            </followMouseRequiresMovement></focus><!-- <focus followMouse=\"yes\"/> --></labwc_config>";
+        assert_eq!(World::default().file(LABWC_RC, without).on_wayland(LABWC), Closes::Yes);
+        let twice = "<labwc_config><focus><followMouse>yes</followMouse></focus>\
+            <focus><followMouse>no</followMouse></focus><focus><followMouse>?</followMouse></focus></labwc_config>";
+        assert_eq!(World::default().file(LABWC_RC, twice).on_wayland(LABWC), Closes::Yes);
+        assert_eq!(World::default().on_wayland(LABWC), Closes::Yes);
     }
 
     #[test]
-    fn other_desktops_do_not() {
-        let kwinrc = windows("FocusFollowsMouse");
-        assert!(!follows(&[("XDG_CURRENT_DESKTOP", "XFCE")], Some("sloppy"), &[&kwinrc]));
-        assert!(!follows(&[("HYPRLAND_INSTANCE_SIGNATURE", ""), ("SWAYSOCK", "")], None, &[]));
+    fn labwc_reads_the_file_it_was_given() {
+        let (yes, no) = (labwc_rc("yes"), labwc_rc("no"));
+        let given = World::default().file("/a/rc.xml", &yes).file(LABWC_RC, &no);
+        for argv in [&["labwc", "-C", "/a"][..], &["labwc", "--config-dir", "/a"], &["labwc", "--config-dir=/a"], &["labwc", "-C/a"], &["labwc", "-dC", "/a"]] {
+            assert_eq!(given.on_wayland(argv), Closes::No, "{argv:?}");
+        }
+        // Budgie 10.10's start line
+        let budgie = World::default().file("/home/a/.config/budgie-desktop/labwc/rc.xml", &yes);
+        let argv = ["labwc", "--config-dir", "/home/a/.config/budgie-desktop/labwc", "-S", "budgie-desktop"];
+        assert_eq!(budgie.on_wayland(&argv), Closes::No);
+        // a relative file is found from where labwc was started
+        let relative = World::default().file("/w/rel.xml", &yes);
+        assert_eq!(relative.on_wayland(&["labwc", "-c", "rel.xml"]), Closes::No);
+        let mut unknown_start = peer(&["labwc", "-c", "rel.xml"]);
+        unknown_start.cwd = None;
+        assert_eq!(World::default().closes(&manager_on_wayland(unknown_start)), Closes::No);
+        // the file given wins over the folder given
+        let both = World::default().file("/a/rc.xml", &no).file("/b.xml", &yes);
+        assert_eq!(both.on_wayland(&["labwc", "-C", "/a", "-c", "/b.xml"]), Closes::No);
+    }
+
+    #[test]
+    fn labwc_reads_the_first_file_that_has_anything_in_it() {
+        let (yes, no) = (labwc_rc("yes"), labwc_rc("no"));
+        let system = World::default().file(LABWC_RC, "").file("/etc/xdg/labwc/rc.xml", &yes);
+        assert_eq!(system.on_wayland(LABWC), Closes::No);
+        let own = World::default().file(LABWC_RC, "<labwc_config/>").file("/etc/xdg/labwc/rc.xml", &yes);
+        assert_eq!(own.on_wayland(LABWC), Closes::Yes);
+        let ordered = World::default().file(LABWC_RC, &no).file("/etc/xdg/labwc/rc.xml", &yes);
+        assert_eq!(ordered.on_wayland(LABWC), Closes::Yes);
+    }
+
+    #[test]
+    fn labwc_merging_its_files_takes_each_setting_from_the_last_that_sets_it() {
+        let (yes, no) = (labwc_rc("yes"), labwc_rc("no"));
+        let unset = World::default().file(LABWC_RC, "<labwc_config/>").file("/etc/xdg/labwc/rc.xml", &yes);
+        assert_eq!(unset.on_wayland(&["labwc", "-m"]), Closes::No);
+        assert_eq!(unset.on_wayland(&["labwc", "--merge-config"]), Closes::No);
+        let over = World::default().file(LABWC_RC, &no).file("/etc/xdg/labwc/rc.xml", &yes);
+        assert_eq!(over.on_wayland(&["labwc", "-m"]), Closes::Yes);
+        // a folder given takes only its own file, merged or not
+        let given = unset.file("/a/rc.xml", "<labwc_config/>");
+        assert_eq!(given.on_wayland(&["labwc", "-m", "-C", "/a"]), Closes::Yes);
+    }
+
+    #[test]
+    fn labwc_finds_its_folders_in_its_own_environment() {
+        let mut started = peer(&["labwc"]);
+        started.environ = Some(vec![
+            ("XDG_CONFIG_HOME".to_string(), "/c".to_string()),
+            ("XDG_CONFIG_DIRS".to_string(), "/d".to_string()),
+        ]);
+        let world = World::default().var("XDG_CONFIG_HOME", "/silo").file("/d/labwc/rc.xml", &labwc_rc("yes"));
+        assert_eq!(world.closes(&manager_on_wayland(started)), Closes::No);
+        // and in Silo's where its own can't be read
+        let mut hidden = peer(&["labwc"]);
+        hidden.environ = None;
+        let world = World::default().var("XDG_CONFIG_HOME", "/silo").file("/silo/labwc/rc.xml", &labwc_rc("yes"));
+        assert_eq!(world.closes(&manager_on_wayland(hidden)), Closes::No);
+    }
+
+    const COSMIC: &[&str] = &["cosmic-comp"];
+    const COSMIC_OWN: &str = "/home/a/.config/cosmic/com.system76.CosmicComp/v1/focus_follows_cursor";
+    const COSMIC_SYSTEM: &str = "/usr/share/cosmic/com.system76.CosmicComp/v1/focus_follows_cursor";
+
+    #[test]
+    fn cosmic_follows_the_cursor() {
+        assert_eq!(World::default().file(COSMIC_OWN, "true").on_wayland(COSMIC), Closes::No);
+        for text in ["false", " false\n"] {
+            assert_eq!(World::default().file(COSMIC_OWN, text).on_wayland(COSMIC), Closes::Yes);
+        }
+        assert_eq!(World::default().on_wayland(COSMIC), Closes::Yes);
+        assert_eq!(World::default().file(COSMIC_SYSTEM, "true").on_wayland(COSMIC), Closes::No);
+        let own_first = World::default().file(COSMIC_OWN, "false").file(COSMIC_SYSTEM, "true");
+        assert_eq!(own_first.on_wayland(COSMIC), Closes::Yes);
+        assert_eq!(World::default().file(COSMIC_OWN, "maybe").on_wayland(COSMIC), Closes::No);
+    }
+
+    #[test]
+    fn xfwm4_click_to_focus() {
+        assert_eq!(World::default().on_x11("Xfwm4"), Closes::AskXfconf);
+        assert!(!xfwm4_closes(Ok(false)));
+        assert!(xfwm4_closes(Ok(true)));
+        assert!(xfwm4_closes(Err(Xfconf::NotFound)));
+        assert!(!xfwm4_closes(Err(Xfconf::Other)));
+    }
+
+    #[test]
+    fn muffin_and_marco_focus_mode() {
+        for (name, schema) in [("Mutter (Muffin)", CINNAMON_WM), ("Metacity (Marco)", MARCO)] {
+            for mode in ["sloppy", "mouse"] {
+                assert_eq!(World::default().mode(schema, mode).on_x11(name), Closes::No, "{name} {mode}");
+            }
+            assert_eq!(World::default().mode(schema, "click").on_x11(name), Closes::Yes, "{name}");
+            // GNOME's key is not theirs
+            assert_eq!(World::default().mode(GNOME_WM, "click").on_x11(name), Closes::No, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_gnome_key_serves_the_mutter_family() {
+        let wayland = [&["/usr/bin/gnome-shell"][..], &["gala"]];
+        let x11 = ["GNOME Shell", "Mutter", "Metacity", "Mutter(Gala)", "Mutter(Budgie)"];
+        let click = World::default().mode(GNOME_WM, "click");
+        for mode in ["sloppy", "mouse"] {
+            let follows = World::default().mode(GNOME_WM, mode);
+            for argv in wayland {
+                assert_eq!(click.on_wayland(argv), Closes::Yes, "{argv:?}");
+                assert_eq!(follows.on_wayland(argv), Closes::No, "{argv:?}");
+            }
+            for name in x11 {
+                assert_eq!(click.on_x11(name), Closes::Yes, "{name}");
+                assert_eq!(follows.on_x11(name), Closes::No, "{name}");
+            }
+        }
+        // no schema installed
+        assert_eq!(World::default().on_x11("GNOME Shell"), Closes::No);
+    }
+
+    #[test]
+    fn the_program_counts_not_the_desktop_name() {
+        let world = World::default()
+            .var("XDG_CURRENT_DESKTOP", "GNOME")
+            .mode(GNOME_WM, "click")
+            .file(LABWC_RC, &labwc_rc("yes"));
+        assert_eq!(world.on_wayland(LABWC), Closes::No);
+        let kde = World::default().var("XDG_CURRENT_DESKTOP", "KDE").mode(GNOME_WM, "sloppy");
+        assert_eq!(kde.on_wayland(&["gnome-shell"]), Closes::No);
+    }
+
+    #[test]
+    fn unknown_programs_stay_open() {
+        let world = World::default()
+            .var("XDG_CURRENT_DESKTOP", "GNOME")
+            .mode(GNOME_WM, "click")
+            .kwinrc(&windows("ClickToFocus"));
+        for argv in [&["Hyprland"][..], &["sway"], &["niri", "--session"], &["wayfire"], &["river"], &["cosmic-session"], &[]] {
+            assert_eq!(world.on_wayland(argv), Closes::No, "{argv:?}");
+        }
+        for name in ["i3", "Fluxbox", "IceWM 3.6.0 (Linux 6.x/x86_64)", "unknown", "", "gnome shell", "KWin "] {
+            assert_eq!(world.on_x11(name), Closes::No, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_sign_is_is_active_where_the_hint_is_missing() {
+        // every program whose setting says click, read where the window
+        // manager does not support _NET_WM_STATE_FOCUSED, closes only once
+        // the window manager's active window has moved
+        let world = World::default()
+            .mode(GNOME_WM, "click")
+            .mode(CINNAMON_WM, "click")
+            .mode(MARCO, "click")
+            .file(OPENBOX_RC, RC_CLICK);
+        let names = ["GNOME Shell", "Mutter", "Metacity", "Mutter(Gala)", "Mutter(Budgie)", "Mutter (Muffin)", "Metacity (Marco)", "KWin", "Openbox"];
+        for name in names {
+            let watched = world.watched_on_x11(name, false);
+            assert_eq!(watched, Some(Watch::Now(FocusSign::IsActive)), "{name}");
+            assert!(!watched.unwrap().sign().closes_at_once(), "{name}");
+            let watched = world.watched_on_x11(name, true);
+            assert_eq!(watched, Some(Watch::Now(FocusSign::Focused)), "{name}");
+            assert!(watched.unwrap().sign().closes_at_once(), "{name}");
+        }
+        let xfwm4 = world.watched_on_x11("Xfwm4", false);
+        assert_eq!(xfwm4, Some(Watch::AfterXfconf(FocusSign::IsActive)));
+        assert!(!xfwm4.unwrap().sign().closes_at_once());
+        assert_eq!(world.watched_on_x11("Xfwm4", true), Some(Watch::AfterXfconf(FocusSign::Focused)));
+    }
+
+    #[test]
+    fn a_settings_file_is_read_whatever_its_encoding() {
+        // a name in Latin-1 inside an otherwise plain file
+        let path = std::env::temp_dir().join(format!("silo-test-rc-{}.xml", std::process::id()));
+        std::fs::write(&path, b"<focus><followMouse>yes</followMouse></focus><theme>Caf\xe9</theme>").unwrap();
+        let text = read_text(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(text.as_deref().and_then(labwc_follows_mouse), Some(true));
+        assert_eq!(read_text(std::path::Path::new("/nonexistent/silo/rc.xml")), None);
     }
 
     fn listed(desktop_file: &str, profile_args: Option<&str>, exec: &str) -> BrowserEntry {
