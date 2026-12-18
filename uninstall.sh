@@ -107,17 +107,39 @@ if [ "${current}" = "${DESKTOP_FILE}" ]; then
             | head -1 | sed 's/.*:.*"\(.*\)"/\1/' || true)
     fi
 
+    # Where the desktop has no setting for it, xdg-settings is the way to
+    # choose a default, so it is offered wherever it is installed
+    by_hand=no
+    if command -v xdg-settings >/dev/null 2>&1; then
+        by_hand=yes
+    fi
     if [ -z "${previous}" ]; then
-        echo "No previous default browser recorded."
-        echo "Set one manually: xdg-settings set default-web-browser <name>.desktop"
+        if [ "${by_hand}" = yes ]; then
+            echo "No previous default browser recorded. Choose one in your system's settings, or run: xdg-settings set default-web-browser <browser>.desktop"
+        else
+            echo "No previous default browser recorded. Choose one in your system's settings."
+        fi
     elif installed "${previous}"; then
         echo "Restoring default browser to ${previous}"
-        xdg-settings set default-web-browser "${previous}" 2>/dev/null \
-            || echo "Set one manually: xdg-settings set default-web-browser <name>.desktop"
-    else
+        if [ "${by_hand}" = no ]; then
+            echo "Silo could not change your default browser, as xdg-settings isn't installed. Choose one in your system's settings."
+        elif ! xdg-settings set default-web-browser "${previous}" 2>/dev/null; then
+            echo "Silo could not change your default browser. Choose one in your system's settings."
+        fi
+    elif [ "${by_hand}" = yes ]; then
         echo "${previous}, your default browser before Silo, is no longer installed. Choose a default browser in your system's settings, or run: xdg-settings set default-web-browser <browser>.desktop"
+    else
+        echo "${previous}, your default browser before Silo, is no longer installed. Choose one in your system's settings."
     fi
 fi
+
+# Removes a file or folder that is there, and fails where it is left. What is
+# not there is not tried: a read-only file system refuses to remove even that
+remove() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        rm -rf -- "$1"
+    fi
+}
 
 # Each removal goes on past one that fails, whose own message says why, so
 # that one thing left does not leave the rest
@@ -130,12 +152,12 @@ if [ -L "${PROGRAM}" ] && [ -e "${PROGRAM}" ]; then
     rm -f -- "${target}" || left="${target}"
 fi
 if [ -z "${left}" ]; then
-    rm -f "${PROGRAM}" || left="${PROGRAM}"
+    remove "${PROGRAM}" || left="${PROGRAM}"
 fi
 
 for data in "${DATA_HOME}" "${HOME}/.local/share"; do
-    rm -f "${data}/applications/${DESKTOP_FILE}" || kept=yes
-    rm -f "${data}/icons/hicolor/128x128/apps/com.nofaff.Silo.png" || kept=yes
+    remove "${data}/applications/${DESKTOP_FILE}" || kept=yes
+    remove "${data}/icons/hicolor/128x128/apps/com.nofaff.Silo.png" || kept=yes
 done
 lists=("${CONFIG_HOME}/mimeapps.list" "${DATA_HOME}/applications/mimeapps.list")
 if [ "${DESKTOP_DIR}" != "${DATA_HOME}/applications" ]; then
@@ -164,14 +186,14 @@ for folder in "${MANIFEST_DIRS[@]}"; do
     manifest="${folder}/com.nofaff.silo.json"
     # a manifest that starts something else is not ours to remove
     if [ -f "${manifest}" ] && grep -qF "\"${HOST_LIB_DIR}/" "${manifest}"; then
-        rm -f "${manifest}" || kept=yes
+        remove "${manifest}" || kept=yes
     fi
 done
-rm -rf "${HOST_LIB_DIR}" || kept=yes
+remove "${HOST_LIB_DIR}" || kept=yes
 update-desktop-database "${DESKTOP_DIR}" 2>/dev/null || true
 
 if [ "${delete_config}" = yes ]; then
-    if rm -rf "${CONFIG_DIR}"; then
+    if remove "${CONFIG_DIR}"; then
         echo "Config deleted."
     else
         kept=yes

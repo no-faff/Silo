@@ -41,7 +41,8 @@ pub enum DefaultBrowser {
     Chosen { name: String },
     OnlyCustom,
     NoBrowser,
-    Failed { name: String, reason: String },
+    /// `no_tool` says that xdg-settings, which changes it, is not installed.
+    Failed { name: String, no_tool: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +58,8 @@ pub struct Report {
     pub program: Result<(), ProgramLeft>,
     /// The mimeapps.list files that name Silo and could not be changed.
     pub lists: Vec<register::ListLeft>,
+    /// The other files and folders of Silo's that could not be removed.
+    pub files: Vec<register::FileLeft>,
 }
 
 /// `current` is the default browser now, or None when it could not be asked.
@@ -193,7 +196,7 @@ pub fn confirm_body(choice: &Choice) -> String {
 
 /// What became of the default, given how setting it went and what the default
 /// reads as afterwards.
-fn outcome(choice: Choice, set: Result<(), String>, now: Option<&str>) -> DefaultBrowser {
+fn outcome(choice: Choice, set: bool, now: Option<&str>) -> DefaultBrowser {
     let (id, name, done) = match choice {
         Choice::NotSilo => return DefaultBrowser::NotSilo,
         Choice::OnlyCustom => return DefaultBrowser::OnlyCustom,
@@ -206,30 +209,15 @@ fn outcome(choice: Choice, set: Result<(), String>, now: Option<&str>) -> Defaul
         }
         Choice::Chosen { id, name } => (id, name.clone(), DefaultBrowser::Chosen { name }),
     };
-    match set {
-        Err(reason) => DefaultBrowser::Failed { name, reason },
-        Ok(()) if now != Some(id.as_str()) => DefaultBrowser::Failed {
-            name,
-            reason: "the change did not take effect".to_string(),
-        },
-        Ok(()) => done,
-    }
+    if set && now == Some(id.as_str()) { done } else { DefaultBrowser::Failed { name, no_tool: false } }
 }
 
-/// Makes `id` the default browser, or says why xdg-settings would not.
-fn set_default(id: &str) -> Result<(), String> {
+/// Makes `id` the default browser, and says whether xdg-settings did. What it
+/// says when it can't is its own, and is not passed on.
+fn set_default(id: &str) -> bool {
     let mut command = register::xdg_settings(30);
     command.args(["set", "default-web-browser", id]);
-    let output = register::answer_of(command).ok_or("could not run xdg-settings")?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&output.stderr);
-    let said = said.lines().rev().map(str::trim).find(|line| !line.is_empty());
-    Err(match said {
-        Some(said) => said.trim_end_matches('.').to_string(),
-        None => format!("xdg-settings failed ({})", output.status),
-    })
+    register::answer_of(command).is_some_and(|output| output.status.success())
 }
 
 fn change_default(config: &Config, found: Vec<BrowserEntry>) -> DefaultBrowser {
@@ -247,7 +235,8 @@ fn change_default(config: &Config, found: Vec<BrowserEntry>) -> DefaultBrowser {
         else {
             return DefaultBrowser::NotSilo;
         };
-        return DefaultBrowser::Failed { name, reason: "your system did not answer".to_string() };
+        let no_tool = launcher::find_on_path("xdg-settings", &launcher::path_folders()).is_none();
+        return DefaultBrowser::Failed { name, no_tool };
     }
     let set = set_default(&id);
     let now = register::ask_default_browser();
@@ -256,7 +245,8 @@ fn change_default(config: &Config, found: Vec<BrowserEntry>) -> DefaultBrowser {
 
 /// Removes the extension's helper and the manifests that start it. A manifest
 /// that starts something else is kept.
-fn remove_helper(home: &Path) {
+fn remove_helper(home: &Path) -> Vec<register::FileLeft> {
+    let mut left = Vec::new();
     let helper = home.join(HELPER_DIR);
     for folder in HELPER_MANIFEST_DIRS {
         let manifest = home.join(folder).join(HELPER_MANIFEST);
@@ -266,20 +256,24 @@ fn remove_helper(home: &Path) {
             .and_then(|json| json.get("path")?.as_str().map(PathBuf::from))
             .is_some_and(|program| program.starts_with(&helper));
         if ours {
-            let _ = std::fs::remove_file(&manifest);
+            left.extend(register::remove_file(&manifest));
         }
     }
-    let _ = std::fs::remove_dir_all(&helper);
+    left.extend(register::remove_folder(&helper));
+    left
 }
 
-fn remove_config() {
+fn remove_config() -> Vec<register::FileLeft> {
     let file = crate::config::config_path();
-    let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_file(file.with_extension("json.tmp"));
+    let left: Vec<_> = [file.clone(), file.with_extension("json.tmp")]
+        .iter()
+        .filter_map(|path| register::remove_file(path))
+        .collect();
     if let Some(folder) = file.parent() {
         // only when nothing else is in it
         let _ = std::fs::remove_dir(folder);
     }
+    left
 }
 
 /// Whether the program was installed by a package. `claimed` is what rpm and
@@ -320,8 +314,7 @@ fn remove_program() -> Result<(), ProgramLeft> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => {
-            let reason = e.to_string();
-            let reason = reason.split(" (os error").next().unwrap_or_default().to_string();
+            let reason = register::plain_reason(&e);
             let by_package = by_package(&path, claimed_by_package(&path, &PACKAGE_TOOLS, 10));
             Err(ProgramLeft { path, by_package, reason })
         }
@@ -356,11 +349,12 @@ pub fn uninstall(keep_config: bool) -> Report {
     let (config, found) =
         crate::migrate::load_and_detect(&crate::config::config_path(), browser::discover);
     let default = change_default(&config, found);
+    let mut files = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        remove_helper(&home);
+        files.extend(remove_helper(&home));
     }
     if !keep_config {
-        remove_config();
+        files.extend(remove_config());
     }
     let program = remove_program();
     if let Some(home) = dirs::home_dir() {
@@ -368,12 +362,13 @@ pub fn uninstall(keep_config: bool) -> Report {
     }
     // While Silo may still be the default and its program is still there, the
     // entry stays, so that links go on opening
-    let lists = if keeps_entry(&default, keep_config, program.is_ok()) {
-        Vec::new()
+    let (entries, lists) = if keeps_entry(&default, keep_config, program.is_ok()) {
+        (Vec::new(), Vec::new())
     } else {
         register::remove_registration()
     };
-    Report { default, program, lists }
+    files.splice(0..0, entries);
+    Report { default, program, lists, files }
 }
 
 impl Report {
@@ -409,9 +404,18 @@ impl Report {
                 "No other browser is installed, so links will not open until you install one and make it your default browser."
                     .to_string(),
             ),
-            DefaultBrowser::Failed { reason, .. } => lines.push(format!(
-                "Silo could not change your default browser: {reason}. Choose one in your system's settings."
-            )),
+            DefaultBrowser::Failed { no_tool, .. } => {
+                let mut line = if *no_tool {
+                    "Silo could not change your default browser, as xdg-settings isn't installed.".to_string()
+                } else {
+                    "Silo could not change your default browser.".to_string()
+                };
+                // a list's line says what to do in its place
+                if self.lists.is_empty() {
+                    line.push_str(" Choose one in your system's settings.");
+                }
+                lines.push(line);
+            }
         }
         let unchanged = "which can't be written, so it may still name Silo as your default browser. Take Silo out of that file, or out of whatever writes it.";
         for list in &self.lists {
@@ -431,6 +435,9 @@ impl Report {
                 format!("Silo's program, {path}, could not be removed: {}.", left.reason)
             });
         }
+        for left in &self.files {
+            lines.push(format!("{} could not be removed: {}.", left.path.display(), left.reason));
+        }
         lines
     }
 
@@ -438,6 +445,7 @@ impl Report {
     pub fn failed(&self) -> bool {
         self.program.is_err()
             || !self.lists.is_empty()
+            || !self.files.is_empty()
             || matches!(self.default, DefaultBrowser::Failed { .. } | DefaultBrowser::OnlyCustom)
     }
 }
@@ -519,7 +527,7 @@ mod tests {
             confirm_body(&Choice::OnlyCustom),
             "This will remove Silo, its settings and rules, and the helper its browser extension uses. Silo can't make a browser you added by hand your default, and it found no other, so you will need to set a default browser yourself."
         );
-        let done = report(outcome(Choice::OnlyCustom, Ok(()), Some(SILO)), None);
+        let done = report(outcome(Choice::OnlyCustom, true, Some(SILO)), None);
         assert_eq!(
             done.lines(),
             ["Silo could not make a browser you added by hand your default, and found no other, so you will need to set a default browser yourself."]
@@ -566,7 +574,7 @@ mod tests {
 
     #[test]
     fn the_entry_stays_only_while_it_can_open_a_link() {
-        let failed = DefaultBrowser::Failed { name: "A".into(), reason: "no".into() };
+        let failed = DefaultBrowser::Failed { name: "A".into(), no_tool: false };
         assert!(keeps_entry(&failed, false, false));
         assert!(keeps_entry(&DefaultBrowser::OnlyCustom, true, false));
         assert!(!keeps_entry(&DefaultBrowser::OnlyCustom, false, false), "no settings, no browsers");
@@ -593,16 +601,16 @@ mod tests {
     #[test]
     fn the_default_is_read_back_after_it_is_set() {
         assert_eq!(
-            outcome(restore(), Ok(()), Some("aaa.desktop")),
+            outcome(restore(), true, Some("aaa.desktop")),
             DefaultBrowser::Restored { name: "AAA".into() }
         );
         assert_eq!(
-            outcome(restore(), Ok(()), Some(SILO)),
-            DefaultBrowser::Failed { name: "AAA".into(), reason: "the change did not take effect".into() }
+            outcome(restore(), true, Some(SILO)),
+            DefaultBrowser::Failed { name: "AAA".into(), no_tool: false }
         );
         assert_eq!(
-            outcome(restore(), Err("no such file".into()), Some(SILO)),
-            DefaultBrowser::Failed { name: "AAA".into(), reason: "no such file".into() }
+            outcome(restore(), false, Some(SILO)),
+            DefaultBrowser::Failed { name: "AAA".into(), no_tool: false }
         );
     }
 
@@ -712,10 +720,10 @@ mod tests {
             Some(by_package) => Err(ProgramLeft {
                 path: "/usr/bin/silo".into(),
                 by_package,
-                reason: "Permission denied".into(),
+                reason: "permission denied".into(),
             }),
         };
-        Report { default, program, lists: Vec::new() }
+        Report { default, program, lists: Vec::new(), files: Vec::new() }
     }
 
     #[test]
@@ -752,6 +760,51 @@ mod tests {
     }
 
     #[test]
+    fn a_default_that_could_not_be_changed_is_said_in_plain_words() {
+        let failed = |no_tool| report(DefaultBrowser::Failed { name: "AAA".into(), no_tool }, None);
+        assert_eq!(
+            failed(true).lines(),
+            ["Silo could not change your default browser, as xdg-settings isn't installed. Choose one in your system's settings."]
+        );
+        let mut done = failed(false);
+        assert_eq!(done.lines(), ["Silo could not change your default browser. Choose one in your system's settings."]);
+        done.lists = vec![register::ListLeft { path: "/a/mimeapps.list".into(), target: None }];
+        assert_eq!(
+            done.lines()[0],
+            "Silo could not change your default browser.",
+            "the list's line says what to do"
+        );
+    }
+
+    #[test]
+    fn the_helper_that_cannot_be_removed_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let helper = home.path().join(HELPER_DIR).join("silo-host.py");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "").unwrap();
+        let file = manifest(home.path(), helper.to_str().unwrap());
+        let lib = home.path().join(".local/lib");
+        let folder = file.parent().unwrap().to_path_buf();
+        for read_only in [&lib, &folder] {
+            std::fs::set_permissions(read_only, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let writes = std::fs::write(lib.join("probe"), "").is_ok();
+
+        let left = remove_helper(home.path());
+        for read_only in [&lib, &folder] {
+            std::fs::set_permissions(read_only, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if writes {
+            eprintln!("skipped: this process can write in a read-only folder, as root can");
+            return;
+        }
+
+        let denied = |path: &Path| register::FileLeft { path: path.to_path_buf(), reason: "permission denied".into() };
+        assert_eq!(left, [denied(&file), denied(&home.path().join(HELPER_DIR))]);
+    }
+
+    #[test]
     fn each_list_that_could_not_be_changed_is_named() {
         let mut done = report(DefaultBrowser::Restored { name: "AAA".into() }, Some(false));
         done.lists = vec![
@@ -764,7 +817,7 @@ mod tests {
                 "AAA is your default browser again.",
                 "Silo could not change /home/ann/.config/mimeapps.list, a link to /nix/store/x/mimeapps.list, which can't be written, so it may still name Silo as your default browser. Take Silo out of that file, or out of whatever writes it.",
                 "Silo could not change /home/ann/.local/share/applications/mimeapps.list, which can't be written, so it may still name Silo as your default browser. Take Silo out of that file, or out of whatever writes it.",
-                "Silo's program, /usr/bin/silo, could not be removed: Permission denied.",
+                "Silo's program, /usr/bin/silo, could not be removed: permission denied.",
             ]
         );
         done.program = Ok(());
@@ -802,13 +855,21 @@ mod tests {
         );
         assert!(packaged.failed());
 
-        let failed = DefaultBrowser::Failed { name: "AAA".into(), reason: "no".into() };
+        let failed = DefaultBrowser::Failed { name: "AAA".into(), no_tool: false };
+        let mut done = report(failed, Some(false));
+        done.files = vec![
+            register::FileLeft { path: "/home/ann/.local/lib/silo".into(), reason: "permission denied".into() },
+        ];
         assert_eq!(
-            report(failed, Some(false)).lines(),
+            done.lines(),
             [
-                "Silo could not change your default browser: no. Choose one in your system's settings.",
-                "Silo's program, /usr/bin/silo, could not be removed: Permission denied.",
+                "Silo could not change your default browser. Choose one in your system's settings.",
+                "Silo's program, /usr/bin/silo, could not be removed: permission denied.",
+                "/home/ann/.local/lib/silo could not be removed: permission denied.",
             ]
         );
+        done.program = Ok(());
+        done.default = DefaultBrowser::NotSilo;
+        assert!(done.failed(), "the helper is left");
     }
 }

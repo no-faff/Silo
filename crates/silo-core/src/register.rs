@@ -418,6 +418,60 @@ fn clean_mimeapps_file(path: &std::path::Path) -> Option<ListLeft> {
     Some(ListLeft { path: path.to_path_buf(), target: is_link.then_some(real) })
 }
 
+/// A file or folder that uninstalling could not remove.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileLeft {
+    pub path: PathBuf,
+    /// Why, in plain words: "permission denied".
+    pub reason: String,
+}
+
+/// An error as a person reads it: its own words, without the error number
+/// and in lower case, to follow a colon.
+pub(crate) fn plain_reason(error: &std::io::Error) -> String {
+    let said = error.to_string();
+    let said = said.split(" (os error").next().unwrap_or_default();
+    let mut letters = said.chars();
+    letters.next().map(|first| first.to_lowercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// Removes the file at `path`. One that is not there is not left.
+pub(crate) fn remove_file(path: &std::path::Path) -> Option<FileLeft> {
+    left_after(path, std::fs::remove_file(path))
+}
+
+/// Removes the folder at `path` and all in it.
+pub(crate) fn remove_folder(path: &std::path::Path) -> Option<FileLeft> {
+    left_after(path, std::fs::remove_dir_all(path))
+}
+
+/// What is left at `path` once removing it has given `result`. A read-only
+/// file system refuses to remove even what is not there, so a failure counts
+/// only where something is still there.
+fn left_after(path: &std::path::Path, result: std::io::Result<()>) -> Option<FileLeft> {
+    let error = result.err()?;
+    let gone = matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    (!gone).then(|| FileLeft { path: path.to_path_buf(), reason: plain_reason(&error) })
+}
+
+/// Removes the desktop file and icon from each of `data_dirs`, and returns
+/// those that are left.
+fn remove_entries(data_dirs: &[PathBuf]) -> Vec<FileLeft> {
+    let mut left = Vec::new();
+    for data in data_dirs {
+        let applications = data.join("applications");
+        let entry = applications.join(DESKTOP_FILENAME);
+        let was_there = entry.symlink_metadata().is_ok();
+        match remove_file(&entry) {
+            Some(kept) => left.push(kept),
+            None if was_there => refresh_database("update-desktop-database", &applications, 10),
+            None => {}
+        }
+        left.extend(remove_file(&data.join("icons/hicolor/128x128/apps/com.nofaff.Silo.png")));
+    }
+    left
+}
+
 fn refresh_database(tool: &str, applications: &std::path::Path, seconds: u32) {
     let _ = limited(seconds, tool).arg(applications).status();
 }
@@ -425,8 +479,9 @@ fn refresh_database(tool: &str, applications: &std::path::Path, seconds: u32) {
 /// Removes the desktop file, the icon and Silo's lines in mimeapps.list, from
 /// the data folder Silo writes to and from ~/.local/share, where install.sh
 /// writes.
-/// Returns the lists that name Silo and could not be changed.
-pub(crate) fn remove_registration() -> Vec<ListLeft> {
+/// Returns the files that could not be removed and the lists that name Silo
+/// and could not be changed.
+pub(crate) fn remove_registration() -> (Vec<FileLeft>, Vec<ListLeft>) {
     let mut data_dirs: Vec<PathBuf> = dirs::data_dir().into_iter().collect();
     if let Some(home) = dirs::home_dir() {
         let usual = home.join(".local/share");
@@ -434,14 +489,7 @@ pub(crate) fn remove_registration() -> Vec<ListLeft> {
             data_dirs.push(usual);
         }
     }
-    for data in &data_dirs {
-        let applications = data.join("applications");
-        if std::fs::remove_file(applications.join(DESKTOP_FILENAME)).is_ok() {
-            refresh_database("update-desktop-database", &applications, 10);
-        }
-        let _ = std::fs::remove_file(data.join("icons/hicolor/128x128/apps/com.nofaff.Silo.png"));
-    }
-    clean_mimeapps_list(&data_dirs)
+    (remove_entries(&data_dirs), clean_mimeapps_list(&data_dirs))
 }
 
 #[cfg(test)]
@@ -516,6 +564,52 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = if yes { 0o755 } else { 0o555 };
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn an_error_is_put_in_plain_words() {
+        let denied = std::io::Error::from_raw_os_error(13);
+        assert_eq!(plain_reason(&denied), "permission denied");
+        assert_eq!(plain_reason(&std::io::Error::from_raw_os_error(30)), "read-only file system");
+    }
+
+    #[test]
+    fn only_what_is_still_there_is_left() {
+        let folder = tempfile::tempdir().unwrap();
+        let there = folder.path().join("there");
+        std::fs::write(&there, "").unwrap();
+        // a read-only file system refuses to remove even what is not there
+        let refused = || Err(std::io::Error::from_raw_os_error(30));
+        assert_eq!(left_after(&folder.path().join("not there"), refused()), None);
+        assert_eq!(
+            left_after(&there, refused()),
+            Some(FileLeft { path: there.clone(), reason: "read-only file system".into() })
+        );
+        assert_eq!(left_after(&there, Ok(())), None);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_removed_is_reported() {
+        let data = tempfile::tempdir().unwrap();
+        let applications = data.path().join("applications");
+        std::fs::create_dir(&applications).unwrap();
+        let entry = applications.join(DESKTOP_FILENAME);
+        std::fs::write(&entry, "[Desktop Entry]\n").unwrap();
+        writable(&applications, false);
+        if std::fs::write(applications.join("probe"), "").is_ok() {
+            writable(&applications, true);
+            eprintln!("skipped: this process can write in a read-only folder, as root can");
+            return;
+        }
+
+        let left = remove_entries(&[data.path().to_path_buf()]);
+        writable(&applications, true);
+
+        // the icon is not there, which is not a failure
+        assert_eq!(left, [FileLeft { path: entry.clone(), reason: "permission denied".into() }]);
+        assert_eq!(remove_file(&data.path().join("nothing")), None, "a file that is not there");
+        assert_eq!(remove_file(&entry), None);
+        assert!(!entry.exists());
     }
 
     #[test]

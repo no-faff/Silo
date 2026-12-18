@@ -245,3 +245,109 @@ fn a_desktop_entry_that_cannot_be_removed_does_not_stop_the_uninstall() {
     assert!(!said.contains("Silo uninstalled."), "{said}");
     assert_eq!(ended.status.code(), Some(1), "{said}");
 }
+
+/// What uninstall.sh says about the default browser, where Silo is the
+/// default and its program no longer starts. `previous` is the earlier default
+/// recorded, `here` whether its desktop file is there, and `xdg_settings`
+/// whether xdg-settings is installed, one that fails to set any default.
+fn said_about_the_default(previous: Option<&str>, here: bool, xdg_settings: bool) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let applications = home.path().join(".local/share/applications");
+    write_program(
+        &applications.join("com.nofaff.Silo.desktop"),
+        "[Desktop Entry]\nExec=/nowhere/silo %u\n",
+    );
+    write_program(
+        &home.path().join(".config/mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/https=com.nofaff.Silo.desktop;\n",
+    );
+    if let Some(previous) = previous {
+        write_program(
+            &home.path().join(".config/silo/config.json"),
+            &format!("{{\"previous_default_browser\": \"{previous}\"}}"),
+        );
+        if here {
+            write_program(&applications.join(previous), "[Desktop Entry]\n");
+        }
+    }
+    // only the tools the script needs, so that xdg-settings is not among them
+    let tools = home.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    for tool in ["bash", "grep", "sed", "awk", "head", "rm", "readlink"] {
+        let found = ["/usr/bin", "/bin"].iter().map(|dir| Path::new(dir).join(tool)).find(|p| p.exists());
+        symlink(found.unwrap_or_else(|| panic!("{tool} not found")), tools.join(tool)).unwrap();
+    }
+    if xdg_settings {
+        write_program(&home.path().join("fake/xdg-settings"), "#!/bin/sh\nexit 1\n");
+    }
+    let mut command = script(home.path());
+    command.env("PATH", format!("{}:{}", home.path().join("fake").display(), tools.display()));
+    // stdin is closed, so the settings are kept
+    let ended = command.output().expect("bash runs");
+    let said = String::from_utf8_lossy(&ended.stdout).to_string();
+    let errors = String::from_utf8_lossy(&ended.stderr);
+    assert!(said.contains("Silo uninstalled."), "{said}{errors}");
+    said
+}
+
+#[test]
+fn with_no_earlier_default_the_way_to_set_one_is_given() {
+    let with = said_about_the_default(None, false, true);
+    assert!(
+        with.contains("No previous default browser recorded. Choose one in your system's settings, or run: xdg-settings set default-web-browser <browser>.desktop\n"),
+        "{with}"
+    );
+    let without = said_about_the_default(None, false, false);
+    assert!(without.contains("No previous default browser recorded. Choose one in your system's settings.\n"), "{without}");
+    assert!(!without.contains("xdg-settings"), "{without}");
+}
+
+#[test]
+fn an_earlier_default_that_could_not_be_set_is_said_in_plain_words() {
+    let with = said_about_the_default(Some("x.desktop"), true, true);
+    assert!(with.contains("Restoring default browser to x.desktop\n"), "{with}");
+    assert!(
+        with.contains("Silo could not change your default browser. Choose one in your system's settings.\n"),
+        "{with}"
+    );
+    assert!(!with.contains("Set one manually"), "{with}");
+    let without = said_about_the_default(Some("x.desktop"), true, false);
+    assert!(
+        without.contains("Silo could not change your default browser, as xdg-settings isn't installed. Choose one in your system's settings.\n"),
+        "{without}"
+    );
+}
+
+#[test]
+fn an_earlier_default_that_has_gone_is_named() {
+    let with = said_about_the_default(Some("x.desktop"), false, true);
+    assert!(
+        with.contains("x.desktop, your default browser before Silo, is no longer installed. Choose a default browser in your system's settings, or run: xdg-settings set default-web-browser <browser>.desktop\n"),
+        "{with}"
+    );
+    let without = said_about_the_default(Some("x.desktop"), false, false);
+    assert!(
+        without.contains("x.desktop, your default browser before Silo, is no longer installed. Choose one in your system's settings.\n"),
+        "{without}"
+    );
+}
+
+#[test]
+fn what_is_not_there_is_not_counted_as_left() {
+    let home = tempfile::tempdir().unwrap();
+    write_program(&home.path().join("fake/xdg-settings"), "#!/bin/sh\n");
+    // as rm is on a read-only file system, where even what is not there can't
+    // be removed
+    write_program(
+        &home.path().join("fake/rm"),
+        "#!/bin/sh\necho \"rm: cannot remove: Read-only file system\" >&2\nexit 1\n",
+    );
+
+    let ended = script(home.path()).output().expect("bash runs");
+
+    let said = String::from_utf8_lossy(&ended.stdout);
+    let errors = String::from_utf8_lossy(&ended.stderr);
+    assert!(ended.status.success(), "{said}{errors}");
+    assert!(said.contains("Silo uninstalled."), "{said}");
+    assert!(errors.is_empty(), "{errors}");
+}
