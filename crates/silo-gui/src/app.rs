@@ -192,7 +192,7 @@ fn handle_url(app: &adw::Application, url: &str) {
 
     let browsers = silo_core::browser::picker_browsers(detected, &config, gone.is_some());
 
-    // a settings file with a mistake in it leaves no rules to follow
+    // a settings file that can't be read leaves no rules to follow
     let problem = silo_core::config::problem();
 
     if browsers.is_empty() {
@@ -337,10 +337,10 @@ pub fn save_config(config: &Config) -> bool {
     false
 }
 
-/// Tells the user why the config was not saved: because the settings file has
-/// a mistake in it, or for another reason, such as a folder that cannot be
+/// Tells the user why the config was not saved: because the settings file
+/// can't be read, or for another reason, such as a folder that cannot be
 /// written to. `place` says what the save was for, which the message about a
-/// file with a mistake in it names. `on_close` runs when the message is
+/// file that can't be read names. `on_close` runs when the message is
 /// dismissed.
 pub fn show_save_error(
     parent: Option<&gtk::Window>,
@@ -348,22 +348,28 @@ pub fn show_save_error(
     place: Unread,
     on_close: impl Fn() + 'static,
 ) {
-    if error.kind() == std::io::ErrorKind::InvalidData {
-        show_config_problem(
-            parent,
-            error.to_string().trim_start_matches("invalid config: "),
-            place,
-            on_close,
-        );
-    } else {
-        show_message(
+    match unread_reason(error, silo_core::config::problem()) {
+        Some(why) => show_config_problem(parent, &why, place, on_close),
+        None => show_message(
             parent,
             "Silo couldn't save your settings",
             "Your change hasn't been saved.",
             &format!("{}\n{error}", silo_core::config::config_path().display()),
             on_close,
-        );
+        ),
     }
+}
+
+/// Why a save was refused because the settings file can't be read, given
+/// `problem`, what is wrong with the file now. A file with a mistake in it is
+/// refused as invalid data. One that can't be opened at all is refused with
+/// the system's own error, as a write to a folder that can't be written to
+/// is, so `problem` is what tells those two apart.
+fn unread_reason(error: &std::io::Error, problem: Option<String>) -> Option<String> {
+    problem.or_else(|| {
+        (error.kind() == std::io::ErrorKind::InvalidData)
+            .then(|| error.to_string().trim_start_matches("invalid config: ").to_string())
+    })
 }
 
 /// Where Silo says that the settings file can't be read. Loading such a file
@@ -392,7 +398,7 @@ pub struct UnreadText {
 pub fn unread_text(place: Unread) -> UnreadText {
     let (body, open_settings) = match place {
         Unread::Settings => (
-            "Your settings file has a mistake in it, so Silo is showing the default settings and won't save any changes over it. Fix the mistake and open Settings again, or use Import config on the Rules tab.",
+            "Silo can't read your settings file, so it is showing the default settings and won't save any changes over it. Fix the file and open Settings again, or use Import config on the Rules tab.",
             false,
         ),
         Unread::Link => (
@@ -487,6 +493,20 @@ mod tests {
         assert_eq!(asked(&["--keep-config"]), None);
         assert_eq!(asked(&["--uninstall", "https://example.com"]), None);
         assert_eq!(asked(&[]), None);
+    }
+
+    #[test]
+    fn a_save_refused_over_an_unreadable_file_names_the_file() {
+        use std::io::{Error, ErrorKind};
+        let unread = Some("Permission denied (os error 13)".to_string());
+        // a file that cannot be opened at all is refused with the system's error
+        let refused = Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(unread_reason(&refused, unread.clone()), unread);
+        let broken = Error::new(ErrorKind::InvalidData, "invalid config: expected value");
+        assert_eq!(unread_reason(&broken, None).as_deref(), Some("expected value"));
+        // a file that reads, in a folder that cannot be written to
+        let unwritable = Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(unread_reason(&unwritable, None), None);
     }
 
     #[test]
