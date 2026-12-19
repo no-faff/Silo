@@ -73,16 +73,15 @@ browser it opens. The browser goes straight to the real address, not through the
 
 ## Installing
 
-Silo needs GTK 4.12 and libadwaita 1.5, or newer. On Fedora:
+Silo needs GTK 4.12 or newer and libadwaita 1.5 or newer. Recent releases of Debian, Ubuntu, Fedora, Arch and openSUSE
+have them. Ubuntu 22.04 and Debian 12 have versions of both that are too old for Silo, and openSUSE Leap 15.6 has a
+libadwaita that is too old. So do Linux Mint 21, Pop!_OS 22.04 and elementary OS 7, which are built on Ubuntu 22.04.
 
 ```bash
-sudo dnf install gtk4 libadwaita
-```
-
-On Ubuntu 24.04 or newer (22.04's versions of both are too old):
-
-```bash
-sudo apt install libgtk-4-1 libadwaita-1-0
+sudo apt install libgtk-4-1 libadwaita-1-0       # Debian, Ubuntu and distros built on them
+sudo dnf install gtk4 libadwaita                 # Fedora
+sudo pacman -S gtk4 libadwaita                   # Arch
+sudo zypper install libgtk-4-1 libadwaita-1-0    # openSUSE
 ```
 
 Download the [latest release](../../releases/latest), then:
@@ -113,8 +112,9 @@ browser installed as a Flatpak.
 ## Privacy
 
 Silo has no analytics or telemetry and doesn't connect to anything itself. Your rules and settings are kept in
-`~/.config/silo/config.json`. The "Check URL" button sends the link to Google, because it opens Google's page about
-that link in your browser.
+`~/.config/silo/config.json`, or in `silo/config.json` under `$XDG_CONFIG_HOME` if that is set to a full path. If you
+click "Check URL" on the Open tab, Google sees that link, because the button opens Google's Transparency Report on it
+in your browser.
 
 ## Uninstalling
 
@@ -140,11 +140,17 @@ to remove it with your package manager.
 You need Rust 1.92 or newer and the GTK 4 and libadwaita development packages:
 
 ```bash
-# Fedora
-sudo dnf install gtk4-devel libadwaita-devel gcc glib2-devel pkgconf-pkg-config
+# Debian, Ubuntu and distros built on them
+sudo apt install libgtk-4-dev libadwaita-1-dev libglib2.0-dev build-essential pkg-config
 
-# Ubuntu
-sudo apt install libgtk-4-dev libadwaita-1-dev gcc libglib2.0-dev pkg-config
+# Fedora
+sudo dnf install gtk4-devel libadwaita-devel glib2-devel gcc pkgconf-pkg-config
+
+# Arch
+sudo pacman -S --needed base-devel gtk4 libadwaita
+
+# openSUSE
+sudo zypper install gtk4-devel libadwaita-devel glib2-devel gcc pkgconf-pkg-config
 ```
 
 ```bash
