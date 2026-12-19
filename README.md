@@ -112,8 +112,9 @@ browser installed as a Flatpak.
 ## Privacy
 
 Silo has no analytics or telemetry and doesn't connect to anything itself. Your rules and settings are kept in
-`~/.config/silo/config.json`, or in `silo/config.json` under `$XDG_CONFIG_HOME` if that is set to a full path. The
-"Check URL" button sends the link to Google, because it opens Google's page about that link in your browser.
+`~/.config/silo/config.json`, or in `silo/config.json` under `$XDG_CONFIG_HOME` if that is set to a full path. If you
+click "Check URL" on the Open tab, Google sees that link, because the button opens Google's Transparency Report on it
+in your browser.
 
 ## Uninstalling
 
