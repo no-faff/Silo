@@ -1,4 +1,5 @@
 use adw::prelude::*;
+use gtk::gio;
 use silo_core::browser::BrowserEntry;
 use silo_core::config::{self, BrowserRef, Config, Rule};
 use std::cell::RefCell;
@@ -24,7 +25,6 @@ fn save_browser_order_swapped(browsers: &[BrowserEntry], a: usize, b: usize) -> 
 #[derive(Clone)]
 struct RulesList {
     window: adw::PreferencesWindow,
-    browsers: Rc<Vec<BrowserEntry>>,
     search: gtk::SearchEntry,
     /// Holds the rows. They are added to a preferences group directly so that
     /// the Settings window's own search finds them.
@@ -42,7 +42,6 @@ struct RuleRow {
 
 /// The heading with the filter box, and the group holding the rules.
 fn build_rules_group(
-    browsers: &[BrowserEntry],
     window: &adw::PreferencesWindow,
 ) -> (adw::PreferencesGroup, RulesList) {
     let rules_group = adw::PreferencesGroup::builder()
@@ -61,7 +60,6 @@ fn build_rules_group(
 
     let rules = RulesList {
         window: window.clone(),
-        browsers: Rc::new(browsers.to_vec()),
         search: search.clone(),
         group: adw::PreferencesGroup::new(),
         rows: Rc::default(),
@@ -266,12 +264,13 @@ fn show_add_rule_dialog(rules: &RulesList, editing: Option<(usize, &Rule)>) {
     // Browser list: "Always show picker" + all detected browsers, and the
     // rule's own browser even if it is hidden
     let current = existing.and_then(|r| r.browser.clone());
-    let all_browsers = silo_core::browser::with_names_and_custom(
-        silo_core::browser::discover(),
-        &config::load(),
-    );
+    // looked for now: Settings may have been open since before a browser went
+    let config = config::load();
+    let detected = silo_core::browser::discover();
+    let all_browsers = silo_core::browser::with_names_and_custom(detected.clone(), &config);
+    let shown = silo_core::browser::with_config(detected, &config);
     let (browsers, current_at) =
-        silo_core::browser::rule_choices(&rules.browsers, &all_browsers, current.as_ref());
+        silo_core::browser::rule_choices(&shown, &all_browsers, current.as_ref());
     let browser_names: Vec<String> = std::iter::once("Always show picker".to_string())
         .chain(browsers.iter().map(|b| b.display_name.clone()))
         .collect();
@@ -732,6 +731,74 @@ pub fn edit_custom_browser(app: &adw::Application, name: &str, command: &str, ar
     }
 }
 
+/// Opens Settings on the Rules page. A window already open is built again, as
+/// its lists of browsers are from when it was built, unless a dialog is up in
+/// it, which is left as it is.
+pub fn show_rules_page(app: &adw::Application) -> adw::PreferencesWindow {
+    if let Some(open) = present_open(app) {
+        if open.visible_dialog().is_some() {
+            open.set_visible_page_name("rules");
+            return open;
+        }
+        open.destroy();
+    }
+    let (config, browsers) = crate::app::load_config_and_browsers();
+    show_on_page(app, &config, &browsers, Some("rules"))
+}
+
+/// Opens Settings on the Rules page with the edit dialog for the rule saved
+/// with this `pattern` and `browser`. If no rule is saved exactly so any more,
+/// only the page opens.
+pub fn edit_rule(
+    app: &adw::Application,
+    pattern: &str,
+    browser: &BrowserRef,
+) -> adw::PreferencesWindow {
+    let window = show_rules_page(app);
+    let rule = (pattern.to_string(), browser.desktop_file.clone(), browser.args.clone());
+    // the window has the action from the moment it is built
+    if let Err(e) = window.activate_action(EDIT_RULE, Some(&rule.to_variant())) {
+        eprintln!("silo: {e}");
+    }
+    window
+}
+
+const EDIT_RULE: &str = "rules.edit";
+
+/// Lets `edit_rule` reach the Rules page of the window.
+fn add_edit_rule_action(window: &adw::PreferencesWindow, rules: &RulesList) {
+    let edit = gio::SimpleAction::new(
+        "edit",
+        Some(gtk::glib::VariantTy::new("(ssms)").expect("a valid type string")),
+    );
+    let rules = rules.clone();
+    edit.connect_activate(move |_, wanted| {
+        let Some((pattern, desktop_file, args)) =
+            wanted.and_then(|v| v.get::<(String, String, Option<String>)>())
+        else {
+            return;
+        };
+        // a dialog already up is left as it is: a second copy of a rule's
+        // dialog would save what the first has since changed
+        if rules.window.visible_dialog().is_some() {
+            return;
+        }
+        let wanted = BrowserRef { desktop_file, args };
+        let config = config::load();
+        let found = config
+            .rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.pattern == pattern && r.browser.as_ref() == Some(&wanted));
+        if let Some((at, rule)) = found {
+            show_add_rule_dialog(&rules, Some((at, rule)));
+        }
+    });
+    let group = gio::SimpleActionGroup::new();
+    group.add_action(&edit);
+    window.insert_action_group("rules", Some(&group));
+}
+
 /// Brings the open Settings window forward, if there is one.
 pub fn present_open(app: &adw::Application) -> Option<adw::PreferencesWindow> {
     let open = app
@@ -747,7 +814,12 @@ pub fn show(app: &adw::Application, config: &Config, browsers: &[BrowserEntry]) 
     present_open(app).unwrap_or_else(|| {
         let window = show_on_page(app, config, browsers, None);
         if let Some(why) = config::problem() {
-            crate::app::show_config_problem(Some(window.upcast_ref()), &why, || {});
+            crate::app::show_config_problem(
+                Some(window.upcast_ref()),
+                &why,
+                crate::app::Unread::Settings,
+                || {},
+            );
         }
         window
     })
@@ -794,7 +866,7 @@ pub fn show_on_page(
             .map(|entry| entry.name);
 
         match current_name {
-            Some(name) => format!("You need to do this to allow Silo to work. Your current default, {name}, has been saved and will be restored if you uninstall Silo."),
+            Some(name) => silo_core::uninstall::welcome_promise(&name),
             None => "You need to do this to allow Silo to work.".to_string(),
         }
     };
@@ -855,7 +927,7 @@ pub fn show_on_page(
         // The browser Silo replaces is saved before it is replaced, so that
         // a settings file that cannot be saved never leaves the system default
         // changed with no record of what it was.
-        when_done(std::time::Duration::from_secs(30), silo_core::register::previous_default_browser, timed_out, move |previous| {
+        when_done(Some(std::time::Duration::from_secs(30)), silo_core::register::previous_default_browser, timed_out, move |previous| {
             if let Some(previous) = previous {
                 let mut config = config::load();
                 config.previous_default_browser = Some(previous);
@@ -867,7 +939,7 @@ pub fn show_on_page(
                 }
             }
             let (setup_group, btn_ref) = (setup_group.clone(), btn_ref.clone());
-            when_done(std::time::Duration::from_secs(30), silo_core::register::set_default_browser, timed_out_again, move |result| {
+            when_done(Some(std::time::Duration::from_secs(30)), silo_core::register::set_default_browser, timed_out_again, move |result| {
                 match result {
                     Ok(()) => {
                         // Reopen settings - it'll show the "all set" state
@@ -1221,8 +1293,9 @@ pub fn show_on_page(
     rules_page.add(&unmatched_group);
 
     // Link rules
-    let (rules_group, rules_list) = build_rules_group(browsers, &window);
+    let (rules_group, rules_list) = build_rules_group(&window);
     let refresh_list = rules_list.clone();
+    add_edit_rule_action(&window, &rules_list);
     rules_page.add(&rules_group);
     rules_page.add(&rules_list.group);
 
@@ -1444,6 +1517,15 @@ pub fn show_on_page(
             }
     });
 
+    // Enter in the address field does what Open does
+    // held weakly: the button's own handler holds the field
+    let open_from_field = open_btn.downgrade();
+    url_row.connect_entry_activated(move |_| {
+        if let Some(open) = open_from_field.upgrade() {
+            open.emit_clicked();
+        }
+    });
+
     open_browser_row.add_suffix(&open_btn);
 
     let redirect_row = adw::ActionRow::builder()
@@ -1600,85 +1682,84 @@ pub fn show_on_page(
 
     let uninstall_page = adw::PreferencesPage::builder()
         .title("Uninstall")
+        .name("uninstall")
         .icon_name("user-trash-symbolic")
         .build();
 
-    let previous_browser_name = config.previous_default_browser.as_deref()
-        .and_then(|desktop_file| {
-            silo_core::desktop::find_by_id(desktop_file)
-                .map(|entry| entry.name)
-        });
+    // What uninstalling would do as things are now, which the page and the
+    // confirmation both say
+    fn current_choice() -> silo_core::uninstall::Choice {
+        let (config, found) = crate::app::load_config_and_detect();
+        let current = silo_core::register::default_to_replace();
+        silo_core::uninstall::choice(&config, current.as_deref(), found)
+    }
 
-    let (uninstall_description, uninstall_subtitle) = match &previous_browser_name {
-        Some(name) => (
-            format!("This removes Silo from your system and restores {name} as your default browser."),
-            format!("Remove Silo and restore {name} as your default browser"),
-        ),
-        None => (
-            "This removes Silo from your system. Your default browser was not recorded, so you may need to set one manually afterwards.".to_string(),
-            "Remove Silo from your system".to_string(),
-        ),
-    };
-
-    let uninstall_group = adw::PreferencesGroup::builder()
-        .description(&uninstall_description)
-        .build();
+    // Filled in when the page is shown: finding the answer asks the system
+    // and reads every browser
+    let uninstall_group = adw::PreferencesGroup::new();
 
     let uninstall_row = adw::ActionRow::builder()
         .use_markup(false)
         .title("Uninstall Silo")
-        .subtitle(&uninstall_subtitle)
         .activatable(true)
         .build();
     uninstall_row.add_prefix(&gtk::Image::from_icon_name("user-trash-symbolic"));
 
-    let window_for_uninstall = window.clone();
-    let prev_name_for_uninstall = previous_browser_name.clone();
-    uninstall_row.connect_activated(move |_| {
-        let confirm_body = match &prev_name_for_uninstall {
-            Some(name) => format!("This will remove Silo, its config and rules and restore {name} as your default browser."),
-            None => "This will remove Silo, its config and rules. You may need to set a default browser manually afterwards.".to_string(),
-        };
+    // True while the uninstall runs, when the window is not to be closed: its
+    // report is shown in it
+    let uninstalling = std::rc::Rc::new(std::cell::Cell::new(false));
 
+    let window_for_uninstall = window.clone();
+    let working = uninstalling.clone();
+    uninstall_row.connect_activated(move |_| {
         let dialog = adw::AlertDialog::builder()
             .heading("Uninstall Silo?")
-            .body(&confirm_body)
+            .body(silo_core::uninstall::confirm_body(&current_choice()))
             .build();
         dialog.add_responses(&[("cancel", "Cancel"), ("uninstall", "Uninstall")]);
         dialog.set_response_appearance("uninstall", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
 
         let win = window_for_uninstall.clone();
-        let prev_name = prev_name_for_uninstall.clone();
+        let working = working.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "uninstall" {
-                match silo_core::register::uninstall() {
-                    Ok(()) => {
-                        eprintln!("silo: uninstalled");
-                        let done_body = match &prev_name {
-                            Some(name) => format!("{name} has been restored as your default browser."),
-                            None => "You may need to set a default browser manually.".to_string(),
-                        };
+                // Setting the default can take many seconds, so it runs off
+                // this thread. Every system call it makes has a time limit
+                let hold = win.application().map(|app| app.hold());
+                let progress = progress_dialog("Uninstalling Silo\u{2026}");
+                progress.present(Some(&win));
+                working.set(true);
+                let win = win.clone();
+                let stopped = (progress.clone(), working.clone());
+                let working = working.clone();
+                when_done(
+                    None,
+                    || silo_core::uninstall::uninstall(false),
+                    move || {
+                        let (progress, working) = stopped;
+                        working.set(false);
+                        progress.force_close();
+                    },
+                    move |report| {
+                        let _hold = hold;
+                        working.set(false);
+                        progress.force_close();
+                        let lines = report.lines();
+                        for line in &lines {
+                            eprintln!("silo: {line}");
+                        }
                         let done = adw::AlertDialog::builder()
-                            .heading("Silo has been uninstalled")
-                            .body(&done_body)
+                            .heading(report.heading(false).unwrap_or_default())
+                            .body(lines.join("\n\n"))
                             .build();
                         done.add_responses(&[("close", "Close")]);
                         done.connect_response(None, move |_, _| {
                             std::process::exit(0);
                         });
                         done.present(Some(&win));
-                    }
-                    Err(e) => {
-                        eprintln!("silo: uninstall failed: {e}");
-                        let err = adw::AlertDialog::builder()
-                            .heading("Uninstall failed")
-                            .body(e.to_string())
-                            .build();
-                        err.add_responses(&[("close", "Dismiss")]);
-                        err.present(Some(&win));
-                    }
-                }
+                    },
+                );
             }
         });
         dialog.present(Some(&window_for_uninstall));
@@ -1686,6 +1767,22 @@ pub fn show_on_page(
 
     uninstall_group.add(&uninstall_row);
     uninstall_page.add(&uninstall_group);
+
+    // Worked out each time the page is shown, as Silo may have been made the
+    // default, or a browser removed, since the window opened
+    {
+        let group = uninstall_group.clone();
+        let row = uninstall_row.clone();
+        window.connect_visible_page_name_notify(move |win| {
+            if win.visible_page_name().as_deref() == Some("uninstall") {
+                let choice = current_choice();
+                group.set_description(Some(&gtk::glib::markup_escape_text(
+                    &silo_core::uninstall::page_description(&choice),
+                )));
+                row.set_subtitle(&silo_core::uninstall::row_subtitle(&choice));
+            }
+        });
+    }
 
     // -- assemble window --
 
@@ -1725,13 +1822,23 @@ pub fn show_on_page(
         });
     }
 
+    let confirmed = std::rc::Rc::new(std::cell::Cell::new(false));
     window.connect_close_request(move |win| {
+        if uninstalling.get() {
+            return gtk::glib::Propagation::Stop;
+        }
+
         if is_default {
             return gtk::glib::Propagation::Proceed;
         }
 
         // Check if Silo is now the default browser
         if silo_core::register::is_silo_default() {
+            return gtk::glib::Propagation::Proceed;
+        }
+
+        // closing was confirmed in the dialog below
+        if confirmed.get() {
             return gtk::glib::Propagation::Proceed;
         }
 
@@ -1746,9 +1853,13 @@ pub fn show_on_page(
         dialog.set_default_response(Some("back"));
 
         let win_ref = win.clone();
+        let confirmed = confirmed.clone();
         dialog.connect_response(None, move |_, response| {
             if response == "close" {
-                win_ref.destroy();
+                // closed rather than destroyed, so that a picker waiting for
+                // this window hears of it while the click is fresh
+                confirmed.set(true);
+                win_ref.close();
             } else {
                 win_ref.set_visible_page_name("welcome");
             }
@@ -1763,12 +1874,29 @@ pub fn show_on_page(
     window
 }
 
+/// A spinner and a line, which stay until `force_close`.
+fn progress_dialog(line: &str) -> adw::Dialog {
+    let spinner = gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).build();
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(48)
+        .margin_end(48)
+        .build();
+    content.append(&spinner);
+    content.append(&gtk::Label::new(Some(line)));
+    adw::Dialog::builder().child(&content).can_close(false).build()
+}
+
 /// Runs `work` on another thread and `done` on this one with its result, once
-/// it has finished. `timed_out` runs instead if it takes longer than `limit`.
+/// it has finished. `gave_up` runs instead if the thread ends with no result,
+/// or if it takes longer than `limit`.
 fn when_done<T: Send + 'static>(
-    limit: std::time::Duration,
+    limit: Option<std::time::Duration>,
     work: impl FnOnce() -> T + Send + 'static,
-    timed_out: impl FnOnce() + 'static,
+    gave_up: impl FnOnce() + 'static,
     done: impl FnOnce(T) + 'static,
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1776,7 +1904,7 @@ fn when_done<T: Send + 'static>(
         tx.send(work()).ok();
     });
     let started = std::time::Instant::now();
-    let mut callbacks = Some((timed_out, done));
+    let mut callbacks = Some((gave_up, done));
     gtk::glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
         match rx.try_recv() {
             Ok(result) => {
@@ -1785,14 +1913,17 @@ fn when_done<T: Send + 'static>(
                 }
                 gtk::glib::ControlFlow::Break
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed() > limit => {
-                if let Some((timed_out, _)) = callbacks.take() {
-                    timed_out();
+            Err(std::sync::mpsc::TryRecvError::Empty)
+                if limit.is_none_or(|limit| started.elapsed() <= limit) =>
+            {
+                gtk::glib::ControlFlow::Continue
+            }
+            Err(_) => {
+                if let Some((gave_up, _)) = callbacks.take() {
+                    gave_up();
                 }
                 gtk::glib::ControlFlow::Break
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-            Err(_) => gtk::glib::ControlFlow::Break,
         }
     });
 }

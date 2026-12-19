@@ -1,227 +1,143 @@
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.92+-orange.svg)](https://www.rust-lang.org/)
-[![GTK4](https://img.shields.io/badge/GTK4-libadwaita-blue.svg)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
 
 # Silo
 
-**A browser picker for Linux. Click a link, pick which browser opens it.**
+A browser picker for Linux. You click a link in an email, a chat or a document, and Silo asks which browser, and
+which profile of it, should open the link.
 
-You have a work browser and a personal browser. Or you use different
-profiles for different things. You click a link in an email and it
-opens in the wrong one. Now you have to copy the URL, switch browsers,
-paste it. Every time.
-
-Silo fixes that. Click a link anywhere and Silo asks which browser or
-profile you want. One click and it opens. Set up a rule and it stops
-asking. Work links go to your work browser. Personal links go to your
-personal browser. No copying, no pasting, no thinking about it.
-
-## Why Silo
-
-There are a handful of browser pickers on Linux. [Junction](https://github.com/sonnyp/Junction)
-is the most popular but it has no rules and no profile detection.
-[Linkquisition](https://github.com/nicoulaj/linkquisition) has rules
-but profiles are manual. [Linklever](https://linklever.app) auto-detects
-profiles but it's paid and uses a non-native UI. On Windows,
-[BrowserPicker](https://github.com/AJMortimer/BrowserPicker) by Andrew
-Longmore was the inspiration for this whole project.
-
-I wanted something free, native and thorough: auto-detect every profile
-across every browser family, route links with rules, unwrap tracking
-redirects and look like it belongs on a GNOME or KDE desktop.
+If you use more than one browser, or more than one profile, a link from another app opens in whichever one is the
+default. Silo asks you instead, and stops asking once you've told it where a site belongs.
 
 ## What it does
 
-Silo registers as your default browser. It doesn't replace anything. It
-sits in the middle so that when you click a link outside a browser (in
-an email, a chat app, a document, wherever), Silo pops up and lets you
-choose which browser or profile to open it in.
+The first time you open Silo, its Welcome page has a button that makes it your default browser. Once it is, web
+links you click outside a browser come to it, and it does one of these:
 
-Click "Always" next to a browser and that domain goes straight to
-your chosen browser next time with no popup.
+- If one of your rules matches the link, it opens the link in that rule's browser without asking.
+- If no rule matches, it shows the picker, or opens the link in the browser you chose under "When no rule matches"
+  on the Rules tab of Settings.
+- If the picker would have only one entry, it opens the link there.
 
-## How it compares
+If the browser a rule or that setting names has gone, Silo shows the picker and says so.
 
-| | Silo | Junction | Linkquisition | Linklever | BrowserPicker (Win) |
-|-|------|----------|---------------|-----------|---------------------|
-| Profile auto-detection | All Chromium + Firefox | No | No | Yes | Chrome/Edge/Firefox |
-| Rules | Domain, path, wildcards, contains, exceptions | No | Domain, site, regex | Yes | Hostname, prefix, regex, contains |
-| Redirect unwrapping | SafeLinks + Google, nested | No | Plugin | No | Yes |
-| Fallback browser | Yes | No | No | Yes | Yes |
-| Config export/import | Yes | No | No | No | Yes |
-| Safety check | Google Transparency Report | No | No | No | No |
-| Custom browsers | Yes | Partial | Yes | Yes | Yes |
-| Hide browsers/profiles | Yes | No | Yes | No | Yes |
-| Reorder picker list | Yes | No | No | No | Yes |
-| Firefox containers | Via [Multi-Account Containers](https://addons.mozilla.org/firefox/addon/multi-account-containers/) | No | No | No | Yes |
-| Native UI | GTK4/libadwaita | GTK4 | GTK3 | Avalonia | WPF |
-| Licence | MIT | GPLv3 | MIT | Paid | MIT |
+The picker lists each profile as its own entry, so "Vivaldi - Work" and "Vivaldi - Personal" sit side by side. Click
+one, or press 1 to 9 or 0 for the first ten. Click "Always" beside a browser and links to that site go straight to it
+from then on. Escape closes the picker without opening anything. When a link ends in a Word, Excel or PowerPoint
+file, the picker says Document, Spreadsheet or Presentation under the link's domain.
 
-Silo is the only free, open-source Linux picker with automatic profile
-detection across all Chromium and Firefox-family browsers.
+Where Silo knows your desktop gives focus to a window when you click it, the picker also closes when you click or
+switch to another window. Otherwise it stays until you choose a browser or press Escape. While a Silo Settings window
+is open, it stays either way.
 
-**Firefox containers:** If you use Firefox's Multi-Account Containers
-extension and have set sites to always open in a specific container,
-those assignments work automatically when Silo opens a URL in Firefox.
-The only thing Silo doesn't do yet is let you choose a container on the
-fly in the picker for one-off cases. BrowserPicker supports this via the
-"Open URL in Container" extension.
+## Browsers and profiles
 
-## Profile detection
+Silo finds the profiles of these browsers, including their beta, dev and nightly builds:
 
-Silo finds profiles within each browser, not just the browsers
-themselves:
+- Chrome, Edge, Brave, Vivaldi, Opera, Chromium, Helium, Thorium and Yandex
+- Firefox, Zen, Floorp, LibreWolf, Waterfox and Mullvad Browser
 
-- **Chromium family:** Chrome, Edge, Brave, Vivaldi, Opera, Chromium
-- **Firefox family:** Firefox, Zen, Floorp, LibreWolf, Waterfox, Mullvad Browser
+Copies of them installed as a Flatpak or a Snap have their profiles found too. Another Chromium-based browser has its
+profiles found if its profile folder is named after it. Any other browser shows as one entry, and you can add a
+browser Silo hasn't found, with its own command line, on the Browsers tab of Settings.
 
-"Vivaldi - Work" and "Vivaldi - Personal" appear as separate entries in
-the picker, each opening the correct profile.
-
-## Redirect unwrapping
-
-Links from email and chat are often wrapped in tracking redirects.
-Outlook wraps links through SafeLinks (those long
-`safelinks.protection.outlook.com` URLs) and Google wraps them through
-`google.com/url`. The real destination is buried inside as a parameter.
-
-Silo detects these, strips the wrapper and shows you where the link
-really goes. The picker displays the real domain and your rules match
-against it. This works even when redirects are nested (SafeLinks
-wrapping a Google redirect wrapping the actual URL).
-
-Because Silo opens the real URL directly, the tracking redirect is
-bypassed entirely. Microsoft's SafeLinks server or Google's redirect
-service never receives the click.
-
-Silo also labels Office documents (Word, Excel, PowerPoint) when it
-spots them in a URL, so you know what you're about to open.
+On that tab you can also hide browsers and profiles you don't use and change the order they appear in. A hidden
+browser still opens the links a rule sends to it.
 
 ## Rules
 
-Rules send specific domains straight to a browser without showing the
-picker. Create them from the picker ("Always" button) or from the
-Rules tab in settings.
+Make a rule with "Always" in the picker, or on the Rules tab of Settings.
 
-Patterns can be a plain domain like `github.com` or include a path
-like `github.com/no-faff`. A path pattern matches anything underneath
-it, so `github.com/no-faff` matches `github.com/no-faff/silo` but
-not `github.com/other`. Wildcards work too: `*.corp.com`.
+- `github.com` matches github.com and www.github.com.
+- `*.corp.com` matches every subdomain of corp.com, but not corp.com itself.
+- `github.com/no-faff` matches that path and everything under it, so `github.com/no-faff/silo` but not
+  `github.com/other`.
+- `contains:corp` matches every link with "corp" in its domain or path, such as `corp.com`, `intranet.corp.net/wiki`
+  and `github.com/corp-tools`. Capitals don't matter, and the part of a link after `?` is not searched. If you paste a
+  whole address after `contains:`, Silo keeps only its domain and path.
+- `ext:pdf` matches every link whose path ends in `.pdf`.
 
-A pattern can also be a word: `contains:foo` matches every link with
-foo in its domain or path, so `contains:corp` matches `corp.com`,
-`intranet.corp.net/wiki` and `github.com/corp-tools`. Capitals don't
-matter, and neither does anything after a `?`: a link that only has
-the word in its query, such as `example.com/?q=foo`, doesn't match.
-If you paste an address after `contains:`, Silo keeps the domain and
-path: `contains:https://foo.com:8080/x?q=1` is saved as
-`contains:foo.com/x`.
+When more than one rule matches, the one nearest the top of the list wins. A new rule goes at the bottom, unless Silo
+can tell that a rule above would take its links, in which case it goes just above that rule. The arrows on the Rules
+tab move rules up and down.
 
-`ext:pdf` matches every link whose path ends in `.pdf`, which is how
-files you open from a file manager are matched.
+A rule can also say "Always show picker" for a site, so that you choose each time even when a browser is set under
+"When no rule matches". Suspending rules on the Rules tab shows the picker for every link, even when you chose a
+browser under "When no rule matches", until you turn them back on. The same tab exports your rules and settings to a
+file, and imports a file in place of them.
 
-When more than one rule matches a link, the one nearest the top of the
-list is used. Move rules up and down with the arrows on the Rules tab.
-A rule you add goes below the others unless Silo can tell that one
-above would catch its links first. The arrows move it from there.
+## Tracking links
 
-Exception rules let you force the picker for a specific domain, even
-if you have a fallback browser set. Useful for domains where you
-genuinely want to choose each time.
+Outlook's SafeLinks and Google wrap links in a redirect through their own servers, with the real address inside.
+Silo takes the real address out, even from a redirect inside another, and uses it for your rules, the picker and the
+browser it opens. The browser goes straight to the real address, not through the redirect.
 
 ## Installing
 
-Silo needs GTK4 and libadwaita. On Fedora:
+Silo needs GTK 4.12 and libadwaita 1.5, or newer. On Fedora:
 
 ```bash
 sudo dnf install gtk4 libadwaita
 ```
 
-On Ubuntu 24.04+:
+On Ubuntu 24.04 or newer (22.04's versions of both are too old):
 
 ```bash
 sudo apt install libgtk-4-1 libadwaita-1-0
 ```
 
-Download the [latest release](../../releases/latest), extract and run
-the install script:
+Download the [latest release](../../releases/latest), then:
 
 ```bash
-tar xzf silo-1.4.0-linux-x86_64.tar.gz
-cd silo-1.4.0
+tar xzf silo-1.4.1-linux-x86_64.tar.gz
+cd silo-1.4.1
 ./install.sh
 ```
 
-This copies the binary to `~/.local/bin/` and installs the `.desktop`
-file. Launch Silo from your app launcher or run `silo` in a terminal.
-On first launch it asks to register as your default browser. Your
-previous default is saved and restored if you uninstall.
-
-## Uninstalling
-
-Open settings (launch `silo` with no arguments), go to the Uninstall
-tab and click Uninstall. It restores your previous default browser,
-removes the config and deletes the binary.
-
-## How it works
-
-1. A link is clicked somewhere on your system
-2. Linux calls Silo (it's the registered default browser)
-3. If the link is wrapped in a redirect (SafeLinks, Google), Silo
-   unwraps it to get the real URL
-4. Silo checks your rules. If a rule matches, it opens the assigned
-   browser silently
-5. If no rule matches, Silo either shows the picker or sends the link
-   to whichever browser you've chosen in the "When no rule matches"
-   setting on the Rules tab
-
-Keyboard shortcuts in the picker: 1-9 and 0 select a browser, Escape
-closes without opening anything.
+This puts the `silo` program in `~/.local/bin`, adds Silo to your app menu and installs the helper the Firefox
+extension uses. Open Silo from your app menu, or run `silo`, and its Welcome page has the button that makes it your
+default browser. It sets the default with `xdg-settings`, from the xdg-utils package.
 
 ## Settings
 
-Launch `silo` with no URL to open settings.
+Run `silo` with no link to open Settings. Besides the Browsers and Rules tabs above, it has an Open tab. Paste a
+link there to see the real address inside a SafeLinks or Google link, and open it in the browser you choose. Its
+"Check URL" button opens Google's Transparency Report on that link in your browser.
 
-- **Welcome:** Introduction, how each tab works and default browser
-  registration
-- **Browsers:** All detected browsers and profiles, with toggles to
-  hide any you don't use. Add custom browsers for anything not detected
-  automatically
-- **Rules:** Domain, path and word rules, the "When no rule matches" fallback
-  setting, a suspend toggle to temporarily bypass all rules and config
-  export/import
-- **Open:** Paste a URL and open it directly in any browser. Shows
-  redirect unwrapping in real time and includes a safety check via
-  Google's Transparency Report
-- **About:** Version, GitHub link, report issues and donate
-- **Uninstall:** Remove Silo and restore your previous default browser
+## Firefox extension
+
+[Open with Silo](https://addons.mozilla.org/firefox/addon/open-with-silo/) adds "Open with Silo" to the menu you get
+by right-clicking a link in Firefox, so links inside the browser can go through your rules and the picker too. It
+talks to Silo through the helper `install.sh` installs, which needs Python 3. It can't reach the helper from a
+browser installed as a Flatpak.
 
 ## Privacy
 
-Silo does not collect, store or transmit any data about the links you
-open. It has no analytics, no telemetry and no network access. Your
-config (rules, browser preferences) is a plain JSON file stored locally
-at `~/.config/silo/config.json` and never leaves your machine.
+Silo has no analytics or telemetry and doesn't connect to anything itself. Your rules and settings are kept in
+`~/.config/silo/config.json`. The "Check URL" button sends the link to Google, because it opens Google's page about
+that link in your browser.
 
-The only network request Silo ever makes is if you explicitly click
-"Check URL" on the Open tab, which opens Google's Transparency Report
-in your browser. Silo itself does not contact Google or any other
-service.
+## Uninstalling
 
-When a link has been wrapped by a tracking service (like Outlook
-SafeLinks or Google redirects), Silo strips the wrapper and opens
-the real URL directly. The tracking service never finds out you
-clicked the link.
+Open Settings, go to the Uninstall tab and click Uninstall. This removes your rules and settings too. From a
+terminal, `silo --uninstall` does the same, and `silo --uninstall --keep-config` keeps your rules and settings. The
+`uninstall.sh` in the download also uninstalls Silo, and asks first whether to delete them.
 
-## Compatibility
+If Silo is your default browser when you uninstall it, the browser you had before Silo becomes your default again,
+as long as it is still installed. If it isn't, or Silo doesn't know which it was, Silo makes another browser your
+default and tells you which. If there is no other browser it can use, it tells you so. When `uninstall.sh` removes an
+older Silo, it does this itself: it brings back the browser you had before if it is still installed, and otherwise
+tells you to choose one.
 
-- Requires GTK4 with libadwaita 1.5+. Ubuntu 22.04 and earlier are not supported.
-- Flatpak and Snap browser profiles are detected alongside native installs.
-- If you installed Silo via a package manager, use the package manager to uninstall rather than the built-in uninstall button (which deletes the binary directly).
+Silo removes the program, its app menu entry, its icon and the Firefox extension's helper. It takes the lines naming
+Silo out of your `mimeapps.list`, and removes its settings unless you chose to keep them. Anything it can't change or
+remove, it names.
+
+If a package manager installed Silo, the Uninstall tab and `silo --uninstall` leave the program in place and tell you
+to remove it with your package manager.
 
 ## Building from source
 
-Requires Rust 1.92+ and GTK4/libadwaita development packages:
+You need Rust 1.92 or newer and the GTK 4 and libadwaita development packages:
 
 ```bash
 # Fedora
@@ -235,20 +151,9 @@ sudo apt install libgtk-4-dev libadwaita-1-dev gcc libglib2.0-dev pkg-config
 git clone https://github.com/no-faff/silo.git
 cd silo
 cargo build --release
-strip target/release/silo
 ```
 
-The binary is at `target/release/silo` (about 3.6 MB stripped).
-
-Run the tests:
-
-```bash
-cargo test --workspace
-```
-
-## Browser extensions
-
-[Open with Silo for Firefox](https://github.com/no-faff/silo-firefox) and [Open with Silo for Chrome](https://github.com/no-faff/silo-chrome) add "Open with Silo" to the right-click context menu. Right-click any link, pick a browser. Rules and "Always" work the same way as when Silo intercepts links as your default browser.
+The program is then at `target/release/silo`. Run the tests with `cargo test --workspace`.
 
 ## Licence
 

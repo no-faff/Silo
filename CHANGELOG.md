@@ -1,5 +1,200 @@
 # Changelog
 
+## 1.4.1
+
+### Fixed
+
+- When Silo has no settings file yet and its first start is a clicked
+  link, the picker takes clicks and keys, so the link can be opened.
+  Keys went to the Settings window and the link could not be opened. On
+  Xfwm4 and Openbox the keys still go to Settings until the picker is
+  clicked.
+- On GNOME and KDE with focus following the mouse, the picker stays open
+  when the pointer moves onto another window, as on Hyprland and Sway. It
+  closed there, and the link was lost. See #21.
+- Where focus follows the mouse, the picker stays open as the pointer
+  moves onto another window on labwc, COSMIC, Xfce, Cinnamon, MATE,
+  Pantheon and sessions that run KWin without Plasma. It closed on
+  losing focus, and the link was lost. Silo finds which program gives
+  windows focus and reads that program's own setting.
+- Opening Settings from the picker with its gear keeps the link: the
+  picker stays open while a Silo Settings window is open, the Welcome
+  window on a first run included, and comes forward when the last one
+  closes. Where it closed on losing focus, Settings taking focus closed
+  it and the link was lost.
+- On Openbox, the window manager LXDE uses, a click in another window or
+  Alt+Tab to one closes the picker where Openbox's settings say focus is
+  given by a click. It stayed open there until Escape or a choice. It
+  closes once another window has focus, so dragging it or holding
+  Alt+Tab while choosing a window leaves it open. Where focus follows the
+  mouse, or Silo can't read Openbox's settings, the picker waits.
+- When a rule's browser or profile can't be found, the picker opens with
+  a line saying which rule and which browser, and a button to that rule
+  in Settings. "Always" on the browser you choose gives that rule that
+  browser. The same goes for the browser for links that no rule matches,
+  with a button to the Rules page, and "Always" makes a rule for the
+  link. The picker waits while Settings is open, and when the missing
+  browser has been put right there, the browser the link now goes to is
+  highlighted. A link whose rule's browser was gone opened in the browser
+  for links that no rule matches, or in the picker with no reason given.
+  With one browser left it opened in that browser.
+- When the settings file can't be read, a clicked link shows the picker
+  with a message that none of your settings were used for it and a
+  button to open Settings. When no browser is found, the message shows
+  alone and says the link wasn't opened. Rules were not applied and
+  nothing said so. With one browser the link opened at once, and with
+  only browsers added by hand Silo said to install a browser.
+- "Always" in the picker, while the settings file can't be read, says
+  that the choice can't be saved and that the link opens in the browser
+  you chose when the message is closed. With a mistake in the file it
+  showed the message written for Settings, and with a file that can't be
+  opened it said only that the change hadn't been saved.
+- Settings says it can't read the settings file when the file can't be
+  opened at all, as when its permissions have been removed. It said the
+  file had a mistake in it. A change in Settings refused for that reason
+  gets the same message, where it said only that the change hadn't been
+  saved.
+- A Google link that holds its destination after `url=` and nothing
+  after `q=` opens that site, and rules apply to it. It was treated as a
+  link to google.com.
+- A Google or Outlook link that wraps anything other than a web address
+  opens as it stands. A crafted one could hand the browser an address
+  that was not a web address.
+- Only google.com, google.cat and Google's country domains, such as
+  google.de and google.co.uk, are treated as Google links. A site such as
+  `google.example.net` opens as the link says. It was unwrapped as if it
+  were Google's.
+- A rule for a domain, path or extension with accented letters, or for a
+  path with spaces, such as `münchen.de` or `example.org/my docs`,
+  matches its links. It was saved and never matched. Such a rule, now
+  matching, is used ahead of any rule below it that matches the same
+  link.
+- Beta, dev, canary, snapshot and nightly builds of Chrome, Brave,
+  Vivaldi, Edge and Opera, where the browser has them, list their own
+  profiles. Each listed the stable browser's profiles, if there were any,
+  and choosing one could start it on a new, empty profile. A saved rule
+  for a profile the beta does not have is shown as not found.
+- The Edge Flatpak, Helium, Thorium, Yandex and other Chromium browsers
+  whose profile folder is named after them list their profiles.
+- A Chromium browser installed as a Snap, such as Brave, Vivaldi or Opera,
+  lists the profiles inside the Snap. It listed those of the same browser
+  installed the usual way, if there was one.
+- A Floorp Snap lists the profiles inside the Snap. It listed those of
+  Floorp installed the usual way, if there was one.
+- A Chromium browser whose launcher gives it a profile folder of its own,
+  as `--user-data-dir=/path`, lists the profiles in that folder. It
+  listed those of the browser's usual folder.
+- A rule, or the browser for links that no rule matches, set on a
+  Chromium browser before it had any profiles, moves to the profile that
+  browser opens on a plain start: the one its launcher names, or the one
+  it last used. It moved to the profile whose folder is named Default,
+  and with no such folder it was left pointing at no browser.
+- Firefox and Chromium, when their launcher puts Snap's folder on its
+  search path, are not taken for a Snap, and list their own profiles.
+  They were taken for a Snap.
+- Your own copy of a browser's launcher file in
+  `~/.local/share/applications` takes the place of the system one, so the
+  browser starts with the options you added to it. The system file was
+  read in its place.
+- With `XDG_DATA_DIRS` set but empty, the browsers installed from the
+  system's packages are listed. None of them was.
+- A file opened by its path, with a `#`, `?` or `%` in its name, opens
+  that file. The browser was given an address that named another one.
+- A path with `..` after a folder that is a link to another folder opens
+  the file the system would open. It could open another.
+- `silo report.html`, a file named from the folder you are in, opens that
+  file. It opened Settings.
+- The picker names a local file as it is on disk. A file called
+  `My File.PDF` was shown as `my%20file.pdf`, and "Always" for an accented
+  extension saved it encoded.
+- The helper that lets the browser extension talk to Silo passes Silo
+  nothing that starts with `-`. It passed on whatever it was sent, so
+  Silo could be handed an option, such as `--settings`, in place of a
+  link.
+- When Silo is the default browser, uninstalling it checks that the
+  browser it makes the default is still installed, chooses another if
+  not and says which browser is now the default, or that it could not
+  set one. When the only other
+  browsers were added by hand in Silo, it says that it can't make one of
+  them the default. It tried to set the default to a browser whose
+  program had gone, and said it had restored it.
+- Uninstalling Silo makes your earlier default browser the default again
+  when the settings file has a mistake in it, if the file still names
+  that browser. It made another browser the default.
+- When uninstalling has to choose a browser to be the default, it takes
+  the one you chose for links that no rule matches, then one you have not
+  hidden in Silo, and a hidden one only when no other is left. With no
+  earlier default recorded, it could choose a hidden one.
+- Uninstalling from a terminal whose list of application folders leaves
+  out those of Flatpak and Snap makes an earlier default that is a Snap
+  or Flatpak browser the default again. `xdg-settings` could not find it
+  there.
+- When uninstalling can't set the earlier default browser back, it says
+  so, and says when `xdg-settings` isn't installed.
+  Settings said the earlier browser had been restored whether or not it
+  had, and `uninstall.sh` said nothing of the failure.
+- When uninstalling can't remove Silo's desktop file, icon, the browser
+  extension's helper or its settings, Settings and `silo --uninstall` name
+  each one and why. The Uninstall tab passed over the desktop file, the
+  icon and the settings in silence, so a desktop file left behind kept
+  Silo in the system's list of browsers after it said Silo had been
+  uninstalled.
+- When a `mimeapps.list` names Silo and can't be changed, uninstalling
+  says which list it is and that it may still name Silo as the default
+  browser, then finishes. Settings passed over it in silence.
+- The Uninstall tab removes the browser extension's helper, and
+  says when Silo's program could not be removed, and when a package
+  manager installed it, which then has to remove it. The helper was left
+  behind and a program that stayed was not mentioned.
+- Where `~/.local/bin/silo` is a link to the program, uninstalling
+  removes both. The Uninstall tab left the link, leading nowhere, and
+  `uninstall.sh` left the program.
+- `uninstall.sh` removes Silo's icon and its lines in `mimeapps.list`,
+  which it left behind.
+- `uninstall.sh` finishes when there is no terminal to answer its
+  question about the settings (it keeps them), and when Silo is the
+  default and its settings file records no earlier default browser. It
+  stopped with an error in both cases.
+- `uninstall.sh` goes on past a file it can't remove, and exits
+  with an error. It stopped at the first one.
+- Uninstalling leaves a `mimeapps.list` that is a link as a link, and
+  does not rewrite one that does not name Silo.
+- `install.sh` upgrades Silo while it is open, and says when it is still
+  open, as its window has to be closed for the new version to take
+  links. It stopped with "Text file busy" and left the old version in
+  place.
+- `install.sh` stops and says why when a folder is where Silo's program
+  goes. It said Silo was installed, and links did not open in it.
+- Silo can be made the default browser when its program is in a folder
+  with a space in its name. The file that lets the system start Silo
+  named only part of the path, and the default could not be set.
+
+### Added
+
+- `silo --uninstall`, which `uninstall.sh` runs when the installed program
+  can, uninstalls Silo from the command line in the same way as the
+  Uninstall tab. `--keep-config` keeps the settings and rules.
+
+### Changed
+
+- On desktops whose focus setting Silo doesn't read, such as Wayfire,
+  niri, i3 and IceWM, a click on another window leaves the picker open
+  until you choose a browser or press Escape.
+- Pressing Enter in the Open tab's address field opens the link.
+- The filter on the Rules page finds a rule by its pattern as you would
+  read it: `münchen` finds a rule saved as `xn--mnchen-3ya.de`, and
+  `my docs` finds one saved with `%20`.
+- A saved browser that can't be found reads `Not found:` before the name
+  it was saved under in the Edit rule dialog and under "When no rule
+  matches", so the words stay in view where a long name is cut off.
+- While the Uninstall tab works, it shows a spinner and "Uninstalling
+  Silo…", and the window waits until the report is shown. Each program
+  the Uninstall tab runs has a time limit.
+- When another browser is the default, the Welcome page says that
+  uninstalling Silo makes it the default again if Silo is still the
+  default then and the browser is still installed.
+- Dependencies: serde 1.0.230 and serde_json 1.0.157.
+
 ## 1.4.0
 
 ### Added

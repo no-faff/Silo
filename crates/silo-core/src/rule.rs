@@ -28,7 +28,7 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
 
     if let Some(ext) = pattern.strip_prefix("ext:") {
         let suffix = format!(".{ext}");
-        return path.ends_with(&suffix);
+        return read_path(&path).ends_with(&read_path(&suffix));
     }
 
     // The text is read as written: * and / mean themselves, and the path is
@@ -41,11 +41,8 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
             return false;
         }
         let path = read_path(&path);
-        // an internationalised domain is stored in its xn-- form, so the text
-        // is also looked for in the domain as a person reads it
-        let (unicode_domain, _) = idna::domain_to_unicode(&domain);
         return format!("{domain}{path}").contains(text)
-            || format!("{unicode_domain}{path}").contains(text);
+            || format!("{}{path}", read_domain(&domain)).contains(text);
     }
 
     match pattern.find('/') {
@@ -57,9 +54,15 @@ pub fn url_matches(domain: &str, path: &str, pattern: &str) -> bool {
             let domain_part = &pattern[..idx];
             let path_part = &pattern[idx..]; // includes the leading /
 
-            domain_matches(domain_part, &domain) && path_matches(&path, path_part)
+            domain_matches(domain_part, &domain) && path_matches(&read_path(&path), path_part)
         }
     }
+}
+
+/// A domain as a person reads it. A link holds an internationalised domain in
+/// its xn-- form.
+fn read_domain(domain: &str) -> String {
+    idna::domain_to_unicode(domain).0
 }
 
 /// A path as a person reads it, in lower case: %20 is a space and %C3%A9 is
@@ -70,7 +73,8 @@ fn read_path(path: &str) -> String {
 
 /// Text with its percent-escapes decoded, keeping its capitals. An encoded /,
 /// ? or # stays encoded, as it is part of a name and not a place where the
-/// path divides or ends.
+/// path divides or ends. So does a byte that is not UTF-8 text, so that two
+/// such bytes are not read as the same one.
 fn decode_percent(text: &str) -> String {
     const KEPT: [&str; 3] = ["%2f", "%3f", "%23"];
     let lower = text.to_ascii_lowercase();
@@ -82,7 +86,12 @@ fn decode_percent(text: &str) -> String {
             .filter_map(|kept| lower[at..].find(kept).map(|found| at + found))
             .min();
         let end = next.unwrap_or(text.len());
-        read.push_str(&percent_decode_str(&text[at..end]).decode_utf8_lossy());
+        for chunk in percent_decode_str(&text[at..end]).collect::<Vec<u8>>().utf8_chunks() {
+            read.push_str(chunk.valid());
+            for byte in chunk.invalid() {
+                read.push_str(&format!("%{byte:02X}"));
+            }
+        }
         if let Some(found) = next {
             read.push_str(&text[found..found + 3]);
         }
@@ -91,9 +100,13 @@ fn decode_percent(text: &str) -> String {
     read
 }
 
-/// Matches a domain against a pattern. Supports exact, www prefix and
-/// wildcard subdomains.
+/// Matches a domain against a pattern, each as written or each as a person
+/// reads it. Supports exact, www prefix and wildcard subdomains.
 fn domain_matches(pattern: &str, domain: &str) -> bool {
+    same_domain(pattern, domain) || same_domain(&read_domain_pattern(pattern), &read_domain(domain))
+}
+
+fn same_domain(pattern: &str, domain: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("*.") {
         domain.ends_with(&format!(".{suffix}"))
     } else {
@@ -104,16 +117,19 @@ fn domain_matches(pattern: &str, domain: &str) -> bool {
 /// Matches a URL path against a path pattern.
 /// Without wildcards, acts as a prefix match.
 /// With a trailing /*, requires at least one segment after the prefix.
+/// `url_path` is given as read, and `pattern` as written, so that an encoded
+/// asterisk is not taken for the wildcard.
 fn path_matches(url_path: &str, pattern: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("/*") {
         // Wildcard: must match prefix and have something after it
-        if let Some(rest) = url_path.strip_prefix(prefix) {
+        if let Some(rest) = url_path.strip_prefix(&read_path(prefix)) {
             rest.starts_with('/')
         } else {
             false
         }
     } else {
         // Prefix match on path boundary: exact or followed by /
+        let pattern = read_path(pattern);
         url_path == pattern
             || url_path.starts_with(&format!("{pattern}/"))
     }
@@ -138,40 +154,126 @@ pub fn find_stale_rules<'a>(rules: &'a [Rule], browsers: &[BrowserEntry]) -> Vec
         .collect()
 }
 
-/// Where a link goes without asking: the browser of the rule it matches, or
-/// the fallback. `detected` is every browser found, hidden ones included, as
-/// hiding one only takes it out of the picker.
+/// Where a link goes.
+#[derive(Debug)]
+pub enum Route {
+    /// The browser of the rule it matches, or the fallback.
+    Open(BrowserEntry),
+    /// The picker, naming the saved browser that was not found, if one was not.
+    Ask(Option<Gone>),
+}
+
+/// A saved setting whose browser was not found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gone {
+    Rule { pattern: String, browser: BrowserRef, listed: bool },
+    /// `listed`, here and above: the browser is found, so only the profile
+    /// the setting names is missing.
+    Fallback { browser: BrowserRef, listed: bool },
+}
+
+/// The links a pattern takes, as the picker names them.
+pub fn links_of(pattern: &str) -> String {
+    if let Some(ext) = pattern.strip_prefix("ext:") {
+        format!(".{ext} files")
+    } else if let Some(text) = pattern.strip_prefix(CONTAINS) {
+        format!("links containing {text}")
+    } else {
+        pattern.to_string()
+    }
+}
+
+/// The line the picker shows for a browser that was not found. `installed` is
+/// the name of the browser's desktop file, given when the browser is found and
+/// only its profile is missing.
+pub fn gone_line(gone: &Gone, installed: Option<&str>) -> String {
+    let (setting, browser) = match gone {
+        Gone::Rule { pattern, browser, .. } => {
+            (format!("Your rule for {} opens", links_of(pattern)), browser)
+        }
+        Gone::Fallback { browser, .. } => ("Links that no rule matches go to".to_string(), browser),
+    };
+    let custom = browser.desktop_file.strip_prefix("custom:");
+    match installed.filter(|_| custom.is_none()) {
+        Some(name) => {
+            let vowel = name.starts_with(['A', 'E', 'I', 'O', 'U', 'a', 'e', 'i', 'o', 'u']);
+            let article = if vowel { "an" } else { "a" };
+            format!("{setting} {article} {name} profile that Silo can't find.")
+        }
+        None => {
+            let id = &browser.desktop_file;
+            let name = custom.unwrap_or_else(|| id.strip_suffix(".desktop").unwrap_or(id));
+            format!("{setting} a browser that Silo can't find: {name}.")
+        }
+    }
+}
+
+/// The browser a saved reference opens, if it is found.
+fn find_saved(all: &[BrowserEntry], wanted: &BrowserRef) -> Option<BrowserEntry> {
+    all.iter()
+        .find(|b| b.answers_to(&wanted.desktop_file, wanted.args.as_deref()))
+        .cloned()
+        .or_else(|| unlisted_profile(all, wanted))
+}
+
+/// Where a link goes: without asking, or through the picker. `detected` is
+/// every browser found, hidden ones included, as hiding one only takes it out
+/// of the picker. A rule whose browser is not found asks, and leaves the
+/// fallback alone: the person chose a browser for those links.
 pub fn destination(
     config: &Config,
     detected: &[BrowserEntry],
     domain: &str,
     path: &str,
-) -> Option<BrowserEntry> {
+) -> Route {
     let all = crate::browser::with_names_and_custom(detected.to_vec(), config);
-    let find = |wanted: &BrowserRef| {
-        all.iter()
-            .find(|b| b.answers_to(&wanted.desktop_file, wanted.args.as_deref()))
-            .cloned()
-            .or_else(|| unlisted_profile(&all, wanted))
-    };
 
     // suspended means the picker for everything, the fallback included
     if config.rules_suspended {
-        return None;
+        return Route::Ask(None);
     }
+
+    let listed = |wanted: &BrowserRef| all.iter().any(|b| b.desktop_file == wanted.desktop_file);
 
     if let Some(rule) = find_matching_rule(&config.rules, domain, path) {
         // a rule with no browser asks for the picker
-        let browser = rule.browser.as_ref()?;
-        if let Some(entry) = find(browser) {
-            return Some(entry);
-        }
+        let Some(browser) = rule.browser.as_ref() else {
+            return Route::Ask(None);
+        };
+        return match find_saved(&all, browser) {
+            Some(entry) => Route::Open(entry),
+            None => Route::Ask(Some(Gone::Rule {
+                pattern: rule.pattern.clone(),
+                browser: browser.clone(),
+                listed: listed(browser),
+            })),
+        };
     }
 
-    if config.always_ask {
-        return None;
+    match config.fallback_browser.as_ref().filter(|_| !config.always_ask) {
+        None => Route::Ask(None),
+        Some(browser) => match find_saved(&all, browser) {
+            Some(entry) => Route::Open(entry),
+            None => Route::Ask(Some(Gone::Fallback { browser: browser.clone(), listed: listed(browser) })),
+        },
     }
-    config.fallback_browser.as_ref().and_then(find)
+}
+
+/// Saves the "Always" choice of `browser` for a link. Where the picker was
+/// shown because a rule's browser was not found, that rule takes the choice,
+/// keeping its pattern and place, as a rule for `pattern` could sit behind it
+/// and never be reached. Otherwise a rule for `pattern` is saved.
+pub fn put_choice(rules: &mut Vec<Rule>, gone: Option<&Gone>, pattern: &str, browser: BrowserRef) {
+    let broken = match gone {
+        Some(Gone::Rule { pattern, browser, .. }) => rules
+            .iter()
+            .position(|r| &r.pattern == pattern && r.browser.as_ref() == Some(browser)),
+        _ => None,
+    };
+    match broken {
+        Some(at) => rules[at].browser = Some(browser),
+        None => put_rule(rules, None, Rule { pattern: pattern.to_string(), browser: Some(browser) }),
+    }
 }
 
 /// The profile a saved reference names, when its browser's profiles could not
@@ -201,10 +303,37 @@ fn unlisted_profile(all: &[BrowserEntry], wanted: &BrowserRef) -> Option<Browser
     })
 }
 
-/// Whether two patterns are one rule: capitals do not tell them apart, as
-/// they do not change what a pattern matches.
+/// Whether two patterns are one rule: capitals do not tell them apart, nor
+/// does writing a domain or a path encoded, as neither changes what a pattern
+/// matches.
 fn same_pattern(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    read_pattern(a) == read_pattern(b)
+}
+
+/// A pattern with its domain and path as a person reads them, in lower case.
+/// The closing /* stays apart from an encoded asterisk.
+fn read_pattern(pattern: &str) -> (String, bool) {
+    let pattern = pattern.to_lowercase();
+    if pattern.starts_with(CONTAINS) {
+        return (pattern, false);
+    }
+    if pattern.starts_with("ext:") {
+        return (read_path(&pattern), false);
+    }
+    let (written, wildcard) = match pattern.strip_suffix("/*") {
+        Some(prefix) => (prefix, true),
+        None => (pattern.as_str(), false),
+    };
+    let (domain, path) = written.split_at(written.find('/').unwrap_or(written.len()));
+    (format!("{}{}", read_domain_pattern(domain), read_path(path)), wildcard)
+}
+
+/// A rule's domain as a person reads it, keeping a leading `*.`.
+fn read_domain_pattern(pattern: &str) -> String {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => format!("*.{}", read_domain(suffix)),
+        None => read_domain(pattern),
+    }
 }
 
 /// Adds `new`, or saves it over the rule being edited, which was listed at
@@ -214,7 +343,12 @@ pub fn put_rule(rules: &mut Vec<Rule>, editing: Option<(usize, &Rule)>, new: Rul
     if let Some(at) = edited
         && same_pattern(&rules[at].pattern, &new.pattern)
     {
-        rules[at] = new;
+        rules[at] = new.clone();
+        // the pattern encoded another way would take the edited rule's links
+        rules.retain(|r| {
+            !same_pattern(&r.pattern, &new.pattern)
+                || r.pattern.to_lowercase() == new.pattern.to_lowercase()
+        });
         return;
     }
     let at = edited.or_else(|| rules.iter().position(|r| same_pattern(&r.pattern, &new.pattern)));
@@ -316,11 +450,18 @@ pub fn delete_rule(rules: &mut Vec<Rule>, at: usize, rule: &Rule) {
     }
 }
 
-/// Whether the Rules page's filter box leaves a rule listed: its pattern or its
-/// browser line holds the text, whatever the case.
+/// Whether the Rules page's filter box leaves a rule listed: its pattern, as
+/// saved or as a person reads it, or its browser line holds the text, whatever
+/// the case.
 pub fn matches_filter(pattern: &str, browser_line: &str, filter: &str) -> bool {
     let filter = filter.trim().to_lowercase();
-    pattern.to_lowercase().contains(&filter) || browser_line.to_lowercase().contains(&filter)
+    let (mut read, wildcard) = read_pattern(pattern);
+    if wildcard {
+        read.push_str("/*");
+    }
+    pattern.to_lowercase().contains(&filter)
+        || read.contains(&filter)
+        || browser_line.to_lowercase().contains(&filter)
 }
 
 /// Cleans what was typed into the rule dialog's pattern field: surrounding
@@ -389,19 +530,8 @@ fn address_text(typed: &str) -> String {
     };
     let address = format!("{host}{path}");
     let decoded = decode_percent(&address);
-    let keep_typed = has_escape(&decoded) || (decoded.contains('\u{FFFD}') && !address.contains('\u{FFFD}'));
+    let keep_typed = decode_percent(&decoded) != decoded;
     if keep_typed { address } else { decoded }.trim().to_string()
-}
-
-/// Whether the text holds a percent-escape other than an encoded /, ? or #.
-fn has_escape(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.windows(3).any(|w| {
-        w[0] == b'%'
-            && w[1].is_ascii_hexdigit()
-            && w[2].is_ascii_hexdigit()
-            && !matches!(&w[1..], b"2f" | b"2F" | b"3f" | b"3F" | b"23")
-    })
 }
 
 fn is_scheme(text: &str) -> bool {
@@ -715,7 +845,7 @@ mod tests {
 
     fn goes_to(config: &Config, domain: &str) -> Option<String> {
         let detected = [found("a"), found("b"), found("c")];
-        destination(config, &detected, domain, "/").map(|e| e.display_name)
+        opened(destination(config, &detected, domain, "/"))
     }
 
     #[test]
@@ -791,7 +921,9 @@ mod tests {
         let folder = folder.to_string_lossy().to_string();
         let (config, detected) = profile_not_listed(&folder);
 
-        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
+        let Route::Open(entry) = destination(&config, &detected, "ruled.example", "/") else {
+            panic!("not opened")
+        };
 
         assert_eq!(entry.profile_args, Some(format!("--profile {folder}")));
         assert_eq!(entry.exec, "firefox %u");
@@ -813,9 +945,10 @@ mod tests {
     fn a_profile_folder_that_is_not_there_is_not_opened() {
         let (config, detected) = profile_not_listed("/nowhere/grouped");
 
-        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
-
-        assert_eq!(entry.profile_args, Some("--profile /f/listed".to_string()));
+        assert_eq!(
+            asks(destination(&config, &detected, "ruled.example", "/")),
+            Some(gone_rule("ruled.example", target("--profile /nowhere/grouped")))
+        );
     }
 
     #[test]
@@ -823,24 +956,168 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let folder = dir.path().join("deleted-in-the-manager");
         std::fs::create_dir(&folder).unwrap();
-        let (config, mut detected) = profile_not_listed(&folder.to_string_lossy());
+        let folder = folder.to_string_lossy().to_string();
+        let (config, mut detected) = profile_not_listed(&folder);
         detected[0].partial = false;
 
-        let entry = destination(&config, &detected, "ruled.example", "/").unwrap();
+        assert_eq!(
+            asks(destination(&config, &detected, "ruled.example", "/")),
+            Some(gone_rule("ruled.example", target(&format!("--profile {folder}"))))
+        );
+    }
 
-        assert_eq!(entry.profile_args, Some("--profile /f/listed".to_string()));
+    fn opened(route: Route) -> Option<String> {
+        match route {
+            Route::Open(entry) => Some(entry.display_name),
+            Route::Ask(_) => None,
+        }
+    }
+
+    fn asks(route: Route) -> Option<Gone> {
+        match route {
+            Route::Ask(gone) => gone,
+            Route::Open(entry) => panic!("opened {}", entry.display_name),
+        }
+    }
+
+    fn gone_rule(pattern: &str, browser: BrowserRef) -> Gone {
+        Gone::Rule { pattern: pattern.to_string(), browser, listed: true }
+    }
+
+    fn route(config: &Config, domain: &str) -> Route {
+        destination(config, &[found("a"), found("b"), found("c")], domain, "/")
     }
 
     #[test]
-    fn a_rule_whose_browser_is_gone_leaves_the_fallback() {
+    fn a_rule_whose_browser_is_gone_asks_and_names_the_rule() {
         let mut config = hiding_a_and_b();
         config.rules[0].browser = Some(target("gone"));
-        assert_eq!(goes_to(&config, "ruled.example"), Some("b".to_string()));
+        let expected = Some(gone_rule("ruled.example", target("gone")));
+        assert_eq!(asks(route(&config, "ruled.example")), expected);
         config.fallback_browser = None;
-        assert_eq!(goes_to(&config, "ruled.example"), None);
+        assert_eq!(asks(route(&config, "ruled.example")), expected);
+        config.always_ask = true;
+        assert_eq!(asks(route(&config, "ruled.example")), expected);
+    }
+
+    #[test]
+    fn a_missing_profile_of_a_browser_that_is_found_is_told_apart_from_a_missing_browser() {
+        let listed = |args: &str, desktop_file: &str| {
+            let browser = BrowserRef { desktop_file: desktop_file.to_string(), args: Some(args.to_string()) };
+            let config = Config { fallback_browser: Some(browser), ..Config::default() };
+            match asks(route(&config, "x.org")) {
+                Some(Gone::Fallback { listed, .. }) => listed,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(listed("-P missing", "firefox.desktop"));
+        assert!(!listed("-P missing", "other.desktop"));
+    }
+
+    #[test]
+    fn a_fallback_whose_browser_is_gone_asks_and_names_it() {
+        let mut config = hiding_a_and_b();
+        config.fallback_browser = Some(target("gone"));
+        assert_eq!(
+            asks(route(&config, "other.example")),
+            Some(Gone::Fallback { browser: target("gone"), listed: true })
+        );
+    }
+
+    #[test]
+    fn asking_for_the_picker_names_no_browser() {
+        let mut config = hiding_a_and_b();
+        config.fallback_browser = Some(target("gone"));
+        config.rules[0].browser = None;
+        assert_eq!(asks(route(&config, "ruled.example")), None);
+        config.always_ask = true;
+        assert_eq!(asks(route(&config, "other.example")), None);
+        config.always_ask = false;
+        config.rules_suspended = true;
+        config.rules[0].browser = Some(target("gone"));
+        assert_eq!(asks(route(&config, "ruled.example")), None);
+        assert_eq!(asks(route(&config, "other.example")), None);
+    }
+
+    #[test]
+    fn the_line_names_the_rule_and_the_browser() {
+        let firefox = |args: &str| BrowserRef {
+            desktop_file: "org.mozilla.firefox.desktop".to_string(),
+            args: Some(args.to_string()),
+        };
+        let gone = BrowserRef { desktop_file: "gone-browser.desktop".to_string(), args: None };
+        let custom = BrowserRef { desktop_file: "custom:Work".to_string(), args: None };
+        let line = |pattern: &str, browser: &BrowserRef, installed| {
+            gone_line(&gone_rule(pattern, browser.clone()), installed)
+        };
+        assert_eq!(
+            line("example.org", &firefox("--profile /x"), Some("Firefox")),
+            "Your rule for example.org opens a Firefox profile that Silo can't find."
+        );
+        assert_eq!(
+            line("ext:pdf", &gone, None),
+            "Your rule for .pdf files opens a browser that Silo can't find: gone-browser."
+        );
+        assert_eq!(
+            line("contains:foo", &gone, None),
+            "Your rule for links containing foo opens a browser that Silo can't find: gone-browser."
+        );
+        assert_eq!(
+            line("example.org", &custom, None),
+            "Your rule for example.org opens a browser that Silo can't find: Work."
+        );
+        assert_eq!(
+            gone_line(&Gone::Fallback { browser: firefox("--profile /x"), listed: true }, Some("Firefox")),
+            "Links that no rule matches go to a Firefox profile that Silo can't find."
+        );
+        let opera = |name| line("a.com", &firefox("--profile /x"), Some(name));
+        assert_eq!(opera("Opera"), "Your rule for a.com opens an Opera profile that Silo can't find.");
+        assert_eq!(
+            gone_line(&Gone::Fallback { browser: firefox("--profile /x"), listed: true }, Some("Ungoogled Chromium")),
+            "Links that no rule matches go to an Ungoogled Chromium profile that Silo can't find."
+        );
+        assert_eq!(
+            gone_line(&Gone::Fallback { browser: gone, listed: false }, None),
+            "Links that no rule matches go to a browser that Silo can't find: gone-browser."
+        );
     }
 
     // -- saving a rule --
+
+    #[test]
+    fn a_choice_for_a_rule_whose_browser_is_gone_takes_that_rule() {
+        for broken in ["github.com/gist", "contains:gist"] {
+            let mut config = Config {
+                rules: vec![
+                    rule("a.com"),
+                    Rule { pattern: broken.to_string(), browser: Some(target("gone")) },
+                    rule("c.com"),
+                ],
+                ..Config::default()
+            };
+            let gone = asks(destination(&config, &[found("b")], "github.com", "/gist/abc"));
+
+            put_choice(&mut config.rules, gone.as_ref(), "github.com", target("b"));
+
+            assert_eq!(patterns(&config.rules), ["a.com", broken, "c.com"]);
+            let next = destination(&config, &[found("b")], "github.com", "/gist/abc");
+            assert_eq!(opened(next), Some("b".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_choice_with_no_broken_rule_saves_a_rule_for_the_link() {
+        let mut rules = vec![rule("a.com")];
+        let fallback = Gone::Fallback { browser: target("gone"), listed: true };
+
+        put_choice(&mut rules, Some(&fallback), "b.com", target("b"));
+        put_choice(&mut rules, None, "c.com", target("b"));
+        // a rule changed since the picker opened is left as it now is
+        let stale = gone_rule("a.com", target("gone"));
+        put_choice(&mut rules, Some(&stale), "d.com", target("b"));
+
+        assert_eq!(patterns(&rules), ["a.com", "b.com", "c.com", "d.com"]);
+    }
 
     fn patterns(rules: &[Rule]) -> Vec<&str> {
         rules.iter().map(|r| r.pattern.as_str()).collect()
@@ -1015,6 +1292,17 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_finds_a_rule_by_its_pattern_as_read() {
+        assert!(matches_filter("xn--mnchen-3ya.de", "Brave", "münchen"));
+        assert!(matches_filter("*.xn--mnchen-3ya.de", "Brave", "MÜNCHEN"));
+        assert!(matches_filter("e.org/my%20docs", "Brave", "my docs"));
+        assert!(matches_filter("xn--mnchen-3ya.de", "Brave", "xn--"));
+        assert!(!matches_filter("xn--mnchen-3ya.de", "Brave", "berlin"));
+        assert!(matches_filter("e.org/my%20docs/*", "Brave", "my docs/*"));
+        assert!(matches_filter("xn--mnchen-3ya.de/*", "Brave", "münchen.de/*"));
+    }
+
+    #[test]
     fn a_hidden_custom_browser_still_opens_for_its_rules() {
         use crate::config::{BrowserOverride, Config, CustomBrowser};
         let custom = CustomBrowser { name: "Work".into(), command: "/opt/w".into(), args: None };
@@ -1032,7 +1320,9 @@ mod tests {
             }],
             ..Config::default()
         };
-        let opened = destination(&config, &[], "work.test", "/").unwrap();
+        let Route::Open(opened) = destination(&config, &[], "work.test", "/") else {
+            panic!("not opened")
+        };
         assert_eq!(opened.display_name, "Work");
     }
 
@@ -1125,6 +1415,104 @@ mod tests {
         assert!(link_matches("https://example.org/münchen", "contains:münchen"));
     }
 
+    // -- domain and path rules in the person's own letters --
+
+    #[test]
+    fn a_domain_rule_matches_however_the_domain_is_written() {
+        for link in ["https://münchen.de/x", "https://xn--mnchen-3ya.de/x", "https://WWW.MÜNCHEN.de/x"] {
+            // mu\u{308} is a u followed by a combining diaeresis
+            for pattern in ["münchen.de", "MÜNCHEN.de", "xn--mnchen-3ya.de", "mu\u{308}nchen.de", "münchen.de/x"] {
+                assert!(link_matches(link, pattern), "{pattern} did not match {link}");
+            }
+        }
+        assert!(link_matches("https://a.münchen.de/", "*.münchen.de"));
+        assert!(link_matches("https://a.münchen.de/", "*.xn--mnchen-3ya.de"));
+        assert!(!link_matches("https://münchen.de/", "*.münchen.de"));
+        assert!(!link_matches("https://munchen.de/", "münchen.de"));
+        assert!(!link_matches("https://evilmünchen.de/", "münchen.de"));
+    }
+
+    #[test]
+    fn a_path_rule_matches_with_the_path_encoded_or_read() {
+        let link = "https://e.org/My%20Docs/caf%C3%A9/a.pdf";
+        for pattern in [
+            "e.org/my docs",
+            "e.org/my%20docs",
+            "e.org/My Docs/café",
+            "e.org/my%20docs/caf%C3%A9",
+            "e.org/my docs/*",
+            "e.org/my docs/café/*",
+        ] {
+            assert!(link_matches(link, pattern), "{pattern} did not match");
+        }
+        assert!(!link_matches(link, "e.org/my doc"));
+        assert!(!link_matches(link, "e.org/my docs/café/a.pdf/*"));
+        // an encoded slash is part of a name, not a place where the path divides
+        assert!(!link_matches("https://e.org/a%2Fb", "e.org/a/b"));
+        assert!(!link_matches("https://e.org/a%2Fb/c", "e.org/a"));
+        assert!(link_matches("https://e.org/a%2Fb", "e.org/a%2fb"));
+    }
+
+    #[test]
+    fn escapes_that_are_not_text_are_told_apart() {
+        assert!(link_matches("https://e.org/my%20caf%E9", "e.org/my caf%e9"));
+        assert!(!link_matches("https://e.org/caf%E8", "e.org/caf%e9"));
+        assert!(!link_matches("https://e.org/caf%FF", "e.org/caf%e9"));
+        assert!(!link_matches("https://e.org/x.%E8", "ext:%e9"));
+        assert!(link_matches("https://e.org/caf%E9", "contains:caf%e9"));
+    }
+
+    #[test]
+    fn an_encoded_asterisk_in_a_path_rule_is_not_the_wildcard() {
+        assert!(link_matches("https://e.org/wiki/%2A", "e.org/wiki/%2a"));
+        assert!(!link_matches("https://e.org/wiki/Anything", "e.org/wiki/%2a"));
+    }
+
+    #[test]
+    fn two_spellings_of_one_rule_are_one_rule() {
+        for (first, second) in [
+            ("münchen.de", "xn--mnchen-3ya.de"),
+            ("*.münchen.de", "*.xn--mnchen-3ya.de"),
+            ("e.org/my docs", "e.org/my%20docs"),
+            ("e.org/café/*", "e.org/caf%C3%A9/*"),
+            ("ext:résumé", "ext:r%C3%A9sum%C3%A9"),
+        ] {
+            let mut rules = vec![rule(first), rule("a.com")];
+            put_rule(&mut rules, None, exception_rule(second));
+            assert_eq!(patterns(&rules), [second, "a.com"]);
+        }
+        // the wildcard and an encoded asterisk are two rules
+        let mut rules = vec![rule("e.org/wiki/*")];
+        put_rule(&mut rules, None, rule("e.org/wiki/%2A"));
+        assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn an_edited_rule_leaves_no_other_spelling_to_take_its_links() {
+        let typed = rule("münchen.de");
+        let saved = rule("xn--mnchen-3ya.de");
+        let mut rules = vec![typed, saved.clone(), rule("a.com")];
+        put_rule(&mut rules, Some((1, &saved)), exception_rule("xn--mnchen-3ya.de"));
+        assert_eq!(patterns(&rules), ["xn--mnchen-3ya.de", "a.com"]);
+        assert!(rules[0].browser.is_none());
+    }
+
+    #[test]
+    fn a_pasted_address_with_a_byte_that_is_not_text_matches_its_link() {
+        let url = "https://e.org/my%20caf%E9";
+        let saved = clean_pattern(&format!("contains:{url}"));
+        assert_eq!(saved, "contains:e.org/my caf%E9");
+        assert!(link_matches(url, &saved));
+        assert_eq!(clean_pattern(&saved), saved);
+    }
+
+    #[test]
+    fn an_extension_rule_matches_an_accented_extension() {
+        assert!(link_matches("file:///home/a/x.r%C3%A9sum%C3%A9", "ext:résumé"));
+        assert!(link_matches("https://e.org/x.r%C3%A9sum%C3%A9", "ext:RÉSUMÉ"));
+        assert!(!link_matches("https://e.org/x.resume", "ext:résumé"));
+    }
+
     #[test]
     fn contains_reads_a_decoded_capital() {
         assert!(link_matches("https://e.org/caf%C3%89", "contains:café"));
@@ -1212,7 +1600,7 @@ mod tests {
 
     fn goes_to_path(config: &Config, domain: &str, path: &str) -> Option<String> {
         let detected = [found("a"), found("b"), found("c")];
-        destination(config, &detected, domain, path).map(|e| e.display_name)
+        opened(destination(config, &detected, domain, path))
     }
 
     #[test]
@@ -1230,9 +1618,9 @@ mod tests {
     }
 
     #[test]
-    fn a_contains_rule_whose_browser_is_gone_is_stale_and_leaves_the_fallback() {
+    fn a_contains_rule_whose_browser_is_gone_is_stale_and_asks() {
         let config = contains_config("contains:foo", Some(target("gone")));
-        assert_eq!(goes_to_path(&config, "x.org", "/foo"), Some("b".to_string()));
+        assert_eq!(goes_to_path(&config, "x.org", "/foo"), None);
         let detected = [found("a"), found("b")];
         assert_eq!(find_stale_rules(&config.rules, &detected).len(), 1);
     }

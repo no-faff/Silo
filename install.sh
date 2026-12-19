@@ -10,10 +10,31 @@ FIREFOX_NMH_DIR="${HOME}/.mozilla/native-messaging-hosts"
 
 echo "Installing Silo..."
 
-# Copy binary
+# Copy binary. It is written beside the old one and moved into place: a running
+# program can't be written into, so copying over it fails while Silo is open
 mkdir -p "${INSTALL_DIR}"
-cp "${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
-chmod +x "${INSTALL_DIR}/${BINARY_NAME}"
+# where the program is a link, the file it leads to is the one replaced
+if ! target=$(readlink -f "${INSTALL_DIR}/${BINARY_NAME}"); then
+    echo "Silo was not installed: ${INSTALL_DIR}/${BINARY_NAME} is a link to $(readlink "${INSTALL_DIR}/${BINARY_NAME}"), which can't be followed. Put back what it points to, or delete the link, then run ./install.sh again."
+    exit 1
+fi
+if [ -d "${target}" ]; then
+    echo "Silo was not installed: ${target} is a folder, where the program goes. Move it away, then run ./install.sh again."
+    exit 1
+fi
+trap 'rm -f "${target}.new"' EXIT
+# a Silo that is open goes on running the old program until it is closed
+still_open=no
+for exe in /proc/[0-9]*/exe; do
+    # Linux marks the path of a program replaced since it started
+    running=$(readlink "${exe}" 2>/dev/null || true)
+    if [ "${running% (deleted)}" = "${target}" ]; then
+        still_open=yes
+    fi
+done
+cp "${BINARY_NAME}" "${target}.new"
+chmod +x "${target}.new"
+mv -f "${target}.new" "${target}"
 
 # Install .desktop file, substituting the correct binary path
 mkdir -p "${DESKTOP_DIR}"
@@ -26,7 +47,11 @@ else
     echo "Error: could not find ${DESKTOP_FILE}"
     exit 1
 fi
-sed "s|^Exec=silo |Exec=${INSTALL_DIR}/${BINARY_NAME} |" \
+# a path with a space in it has to be quoted to stay one word
+exec_word="${INSTALL_DIR}/${BINARY_NAME}"
+# behind env, as xdg-settings takes the line's first word without its quotes
+case "${exec_word}" in *" "*) exec_word="env \"${exec_word}\"" ;; esac
+sed "s|^Exec=silo |Exec=${exec_word} |" \
     "${DESKTOP_SRC}" > "${DESKTOP_DIR}/${DESKTOP_FILE}"
 
 # Install icon
@@ -56,6 +81,9 @@ if [ -f "${HOST_SRC}" ] && [ -f "${FIREFOX_MANIFEST_SRC}" ]; then
 fi
 
 echo "Installed to ${INSTALL_DIR}/${BINARY_NAME}"
+if [ "${still_open}" = yes ]; then
+    echo "Silo is still open from before the upgrade. Close its window so that links open in the new version."
+fi
 
 # Check if the install directory is in PATH
 case ":${PATH}:" in

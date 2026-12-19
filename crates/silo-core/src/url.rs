@@ -77,23 +77,120 @@ fn try_unwrap(raw: &str) -> Option<String> {
             .query_pairs()
             .find(|(k, _)| k == "url")
             .map(|(_, v)| v.to_string())?;
-        if !inner.is_empty() {
+        if is_web_address(&inner) {
             return Some(inner);
         }
     }
 
-    // Google redirect (all regional variants: google.com, google.co.uk, etc.)
-    if (host.starts_with("google.") || host.contains(".google.")) && parsed.path() == "/url" {
-        let inner = parsed
-            .query_pairs()
-            .find(|(k, _)| k == "q")
-            .map(|(_, v)| v.to_string())?;
-        if !inner.is_empty() {
-            return Some(inner);
-        }
+    // Google redirect (google.com and Google's country domains).
+    // The destination is in q=, or in url= when q= holds no web address, as q=
+    // can be empty or hold search words. Only a web address is taken.
+    if is_google_host(&host) && parsed.path() == "/url" {
+        let value = |name: &str| {
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.to_string())
+                .filter(|v| is_web_address(v))
+        };
+        return value("q").or_else(|| value("url"));
     }
 
     None
+}
+
+/// Whether the host is google.com, google.cat or a country domain such as
+/// google.de, google.co.uk or google.com.au, or a subdomain of one. A host
+/// that only has a "google" label, such as google.example.net, is not.
+fn is_google_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    let Some(at) = labels.iter().rposition(|label| *label == "google") else {
+        return false;
+    };
+    let country = |label: &str| label.len() == 2 && label.bytes().all(|b| b.is_ascii_lowercase());
+    match labels[at + 1..] {
+        ["com" | "cat"] => true,
+        [cc] => country(cc),
+        ["co" | "com", cc] => country(cc),
+        _ => false,
+    }
+}
+
+/// Whether the text is an http or https address as it stands. It is opened as
+/// written, so a space before it or a missing // is not tidied away.
+fn is_web_address(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")) && url::Url::parse(text).is_ok()
+}
+
+/// The address for what Silo was started with: an absolute path becomes a
+/// `file://` address, encoded so that a `#`, `?` or `%` in a name stays part of
+/// the name. Anything else is left as it is.
+pub fn address_of(arg: String) -> String {
+    match url::Url::from_file_path(&arg) {
+        Ok(address) => address.to_string(),
+        Err(()) => arg,
+    }
+}
+
+/// The same for an argument given in `folder`: a relative path that names a
+/// file there is that file's address. A path, relative or whole, names the file
+/// the system would open for it.
+pub fn address_given_in(arg: String, folder: Option<&std::path::Path>) -> String {
+    let path = !arg.contains("://") && !arg.starts_with('-');
+    // joining leaves a whole path as it is
+    let file = folder.filter(|_| path).map(|folder| folder.join(&arg)).filter(|f| f.is_file());
+    let Some(mut file) = file else {
+        return address_of(arg);
+    };
+    // an address drops `..` as text, which names another file when the folder
+    // before it is a link, so the links are followed first
+    if file.components().any(|c| c == std::path::Component::ParentDir)
+        && let (Some(parent), Some(name)) = (file.parent(), file.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        file = parent.join(name);
+    }
+    url::Url::from_file_path(&file).map(String::from).unwrap_or(arg)
+}
+
+/// What the picker says about a local file, and the rule its "Always" saves.
+#[derive(Debug)]
+pub struct FileText {
+    pub heading: Option<String>,
+    pub hint: String,
+    pub rule_pattern: String,
+}
+
+pub fn file_text(processed: &ProcessedUrl) -> FileText {
+    // the name as it is on disk: `processed.path` is encoded and in lower case
+    let on_disk = url::Url::parse(&processed.final_url)
+        .ok()
+        .and_then(|u| u.to_file_path().ok());
+    let path = on_disk
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new(processed.path.as_str()));
+    let filename = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    // an extension the read form cannot match or the rule dialog would refuse,
+    // such as one holding a # or a space, is saved encoded
+    let saved = ext.clone().map(|ext| {
+        let pattern = format!("ext:{ext}");
+        let usable = crate::rule::url_matches("", &processed.path, &pattern)
+            && crate::rule::pattern_problem(&pattern).is_none();
+        match std::path::Path::new(processed.path.as_str()).extension() {
+            Some(encoded) if !usable => encoded.to_string_lossy().into_owned(),
+            _ => ext,
+        }
+    });
+    FileText {
+        heading: ext.as_ref().map(|e| format!(".{e} files")),
+        hint: format!(
+            "Choose a browser to open {}. Esc to close.",
+            filename.as_deref().unwrap_or("Local file")
+        ),
+        rule_pattern: saved.map(|e| format!("ext:{e}")).unwrap_or_default(),
+    }
 }
 
 /// Returns the Office document type if the URL path ends with a known
@@ -217,6 +314,87 @@ mod tests {
         assert!(!result.was_redirected);
     }
 
+    #[test]
+    fn google_url_parameter_unwraps_when_q_is_missing_or_empty() {
+        for wrapped in [
+            "https://www.google.com/url?sa=t&url=https%3A%2F%2Fexample.com%2Fpage&usg=x",
+            "https://www.google.com/url?sa=t&rct=j&q=&esrc=s&url=https%3A%2F%2Fexample.com%2Fpage",
+        ] {
+            let result = process_url(wrapped);
+            assert_eq!(result.final_url, "https://example.com/page", "{wrapped}");
+            assert_eq!(result.domain, Some("example.com".to_string()), "{wrapped}");
+        }
+    }
+
+    #[test]
+    fn google_url_parameter_unwraps_beside_search_words_in_q() {
+        let result = process_url("https://www.google.com/url?q=rust+book&url=https%3A%2F%2Fexample.com%2F");
+        assert_eq!(result.final_url, "https://example.com/");
+        let both = process_url("https://www.google.com/url?q=https%3A%2F%2Fa.example&url=https%3A%2F%2Fb.example");
+        assert_eq!(both.final_url, "https://a.example");
+    }
+
+    #[test]
+    fn google_redirect_takes_only_web_addresses() {
+        for inner in ["rust+book", "www.example.com", "file%3A%2F%2F%2Fetc%2Fpasswd", "mailto%3Aa%40b.com", "--incognito"] {
+            for name in ["q", "url"] {
+                let wrapped = format!("https://www.google.com/url?{name}={inner}");
+                let result = process_url(&wrapped);
+                assert_eq!(result.final_url, wrapped);
+            }
+        }
+        for inner in ["%20https%3A%2F%2Fexample.com", "https%3Aexample.com"] {
+            let wrapped = format!("https://www.google.com/url?q={inner}");
+            assert_eq!(process_url(&wrapped).final_url, wrapped);
+        }
+        let plain = process_url("https://www.google.com/url?q=HTTP%3A%2F%2Fexample.com");
+        assert_eq!(plain.final_url, "HTTP://example.com");
+    }
+
+    #[test]
+    fn safelinks_takes_only_web_addresses() {
+        for inner in ["chrome%3A%2F%2Fsettings", "ftp%3A%2F%2Fhost%2Ffile", "file%3A%2F%2Fhost%2Ffile", "--incognito"] {
+            let wrapped = format!("https://eur02.safelinks.protection.outlook.com/?url={inner}&data=abc");
+            assert_eq!(process_url(&wrapped).final_url, wrapped);
+        }
+    }
+
+    #[test]
+    fn googles_own_hosts_are_unwrapped() {
+        for host in [
+            "google.com",
+            "www.google.com",
+            "news.google.com",
+            "www.google.co.uk",
+            "google.com.au",
+            "www.google.de",
+            "www.google.cat",
+            "WWW.GOOGLE.COM",
+            "www.google.com.",
+        ] {
+            let result = process_url(&format!("https://{host}/url?q=https%3A%2F%2Fexample.com%2F"));
+            assert_eq!(result.final_url, "https://example.com/", "{host}");
+        }
+    }
+
+    #[test]
+    fn hosts_that_only_look_like_google_are_not_unwrapped() {
+        for host in [
+            "google.example.net",
+            "www.google.co.uk.evil.com",
+            "google.com.evil.com",
+            "notgoogle.com",
+            "google.evil",
+            "google.co.evil",
+            "google.net.uk",
+            "google.com.a1",
+            "google",
+        ] {
+            let wrapped = format!("https://{host}/url?url=https%3A%2F%2Fexample.com%2F");
+            assert_eq!(process_url(&wrapped).final_url, wrapped, "{host}");
+        }
+    }
+
     // -- Nested/recursive unwrapping --
 
     #[test]
@@ -304,6 +482,105 @@ mod tests {
     fn non_office_url() {
         let result = process_url("https://github.com/readme.md");
         assert_eq!(result.office_doc, None);
+    }
+
+    // -- what the picker says about a local file --
+
+    fn file(url: &str) -> FileText {
+        file_text(&process_url(url))
+    }
+
+    #[test]
+    fn a_local_file_is_named_as_it_is_on_disk() {
+        let text = file("file:///home/a/My%20File.PDF");
+        assert_eq!(text.hint, "Choose a browser to open My File.PDF. Esc to close.");
+        assert_eq!(text.heading.as_deref(), Some(".pdf files"));
+        assert_eq!(text.rule_pattern, "ext:pdf");
+    }
+
+    #[test]
+    fn an_accented_extension_is_shown_and_saved_in_its_own_letters() {
+        let text = file("file:///home/a/x.R%C3%A9sum%C3%A9");
+        assert_eq!(text.hint, "Choose a browser to open x.Résumé. Esc to close.");
+        assert_eq!(text.heading.as_deref(), Some(".résumé files"));
+        assert_eq!(text.rule_pattern, "ext:résumé");
+    }
+
+    #[test]
+    fn the_saved_file_rule_matches_the_file_and_can_be_edited() {
+        for url in [
+            "file:///home/a/x.r%C3%A9sum%C3%A9",
+            "file:///home/a/notes.my%20file",
+            "file:///home/a/odd.a%23b",
+            "file:///home/a/odd.a%3Fb",
+            "file:///home/a/x.caf%E9",
+            "file:///home/a/page.html",
+        ] {
+            let processed = process_url(url);
+            let pattern = file_text(&processed).rule_pattern;
+            assert!(crate::rule::url_matches("", &processed.path, &pattern), "{pattern} for {url}");
+            assert_eq!(crate::rule::pattern_problem(&pattern), None, "{pattern} for {url}");
+        }
+    }
+
+    #[test]
+    fn the_heading_is_read_even_when_the_rule_is_saved_encoded() {
+        let text = file("file:///home/a/notes.my%20file");
+        assert_eq!(text.heading.as_deref(), Some(".my file files"));
+        assert_eq!(text.rule_pattern, "ext:my%20file");
+    }
+
+    #[test]
+    fn a_file_with_no_extension_has_no_heading_and_no_rule() {
+        let text = file("file:///home/a/Make%20File");
+        assert_eq!(text.hint, "Choose a browser to open Make File. Esc to close.");
+        assert_eq!(text.heading, None);
+        assert_eq!(text.rule_pattern, "");
+    }
+
+    // -- a file given as a plain path --
+
+    #[test]
+    fn a_plain_path_becomes_the_address_of_that_file() {
+        for name in ["C# notes.html", "100%41.txt", "what?.html", "My File.pdf"] {
+            let path = format!("/home/a/{name}");
+            let address = address_of(path.clone());
+            let back = url::Url::parse(&address).unwrap().to_file_path().unwrap();
+            assert_eq!(back, std::path::PathBuf::from(&path), "{address}");
+        }
+    }
+
+    #[test]
+    fn anything_but_an_absolute_path_is_left_as_given() {
+        for arg in ["https://example.com/a b#c", "file:///tmp/a%20b", "notes.html", "./a#b", "--settings", ""] {
+            assert_eq!(address_of(arg.to_string()), arg);
+        }
+        // a file that is not there still has an address
+        assert_eq!(address_of("/nowhere/x.pdf".into()), "file:///nowhere/x.pdf");
+    }
+
+    #[test]
+    fn a_relative_path_to_a_file_is_opened_from_the_callers_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::fs::write(root.join("real/report #1.html"), "").unwrap();
+        std::fs::write(root.join("real/sub/a.html"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("real/sub"), root.join("link")).unwrap();
+        let file = |folder: &str, arg: &str| {
+            let address = address_given_in(arg.to_string(), Some(&root.join(folder)));
+            url::Url::parse(&address).ok().and_then(|u| u.to_file_path().ok())
+        };
+
+        assert_eq!(file("real", "report #1.html"), Some(root.join("real/report #1.html")));
+        assert_eq!(file("real", "./sub/a.html"), Some(root.join("real/sub/a.html")));
+        // `..` after a link goes up from where the link leads
+        assert_eq!(file(".", "link/../report #1.html"), Some(root.join("real/report #1.html")));
+        let whole = root.join("link/../report #1.html");
+        assert_eq!(file("real", whole.to_str().unwrap()), Some(root.join("real/report #1.html")));
+        for arg in ["missing.html", "sub", "--settings", "https://example.com", ""] {
+            assert_eq!(address_given_in(arg.to_string(), Some(&root.join("real"))), arg);
+        }
     }
 
     // -- helpers --

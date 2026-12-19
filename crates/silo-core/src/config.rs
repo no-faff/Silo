@@ -106,15 +106,26 @@ fn problem_in(path: &std::path::Path) -> Option<String> {
     }
 }
 
-/// Returns default config if the file is missing or corrupt.
+/// Returns default config if the file is missing or corrupt. A corrupt file
+/// still gives its `previous_default_browser`, which uninstalling needs to
+/// hand links back.
 pub fn load_from(path: &std::path::Path) -> Config {
     match std::fs::read_to_string(path) {
         Ok(contents) => serde_json::from_str(&contents).unwrap_or_else(|e| {
             eprintln!("silo: failed to parse config: {e}");
-            Config::default()
+            Config { previous_default_browser: previous_default_in(&contents), ..Config::default() }
         }),
         Err(_) => Config::default(),
     }
+}
+
+/// The value of `previous_default_browser` in text that is not valid JSON.
+fn previous_default_in(text: &str) -> Option<String> {
+    text.match_indices("\"previous_default_browser\"").find_map(|(at, key)| {
+        let rest = text[at + key.len()..].trim_start().strip_prefix(':')?;
+        let (value, _) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+        (!value.is_empty()).then(|| value.to_string())
+    })
 }
 
 pub fn save(config: &Config) -> Result<(), std::io::Error> {
@@ -347,6 +358,27 @@ mod tests {
         save_to(&config, &path).unwrap();
 
         assert_eq!(load_from(&path), config);
+    }
+
+    #[test]
+    fn the_earlier_default_is_read_from_a_file_with_a_mistake_in_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let loaded = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            load_from(&path).previous_default_browser
+        };
+
+        // a comma too many
+        let found = loaded("{\"previous_default_browser\": \"x.desktop\", \"rules\": [],}");
+        assert_eq!(found.as_deref(), Some("x.desktop"));
+        let found = loaded("{ half\n  \"previous_default_browser\" :\n \"y.desktop\"");
+        assert_eq!(found.as_deref(), Some("y.desktop"));
+
+        assert_eq!(loaded("{\"previous_default_browser\": null,}"), None);
+        assert_eq!(loaded("{\"previous_default_browser\": \"\",}"), None);
+        assert_eq!(loaded("{\"previous_default_browser\": \"cut.off"), None);
+        assert_eq!(loaded("{ half"), None);
     }
 
     #[test]

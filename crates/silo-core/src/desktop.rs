@@ -6,11 +6,20 @@ pub struct DesktopEntry {
     pub icon: String,
     pub mime_types: Vec<String>,
     pub no_display: bool,
+    /// Set by Hidden=true, which marks an entry as deleted.
+    pub hidden: bool,
 }
 
 impl DesktopEntry {
+    /// Whether the app menu offers it as a browser.
     pub fn is_browser(&self) -> bool {
-        !self.no_display && self.mime_types.iter().any(|m| m == "x-scheme-handler/http")
+        !self.no_display && self.opens_links()
+    }
+
+    /// Whether it claims web links and is not marked deleted. One left off the
+    /// app menu (NoDisplay) still does.
+    pub fn opens_links(&self) -> bool {
+        !self.hidden && self.mime_types.iter().any(|m| m == "x-scheme-handler/http")
     }
 
     /// First token of the Exec line (strips %u, %f etc).
@@ -41,6 +50,7 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
     let mut icon = None;
     let mut mime_types = Vec::new();
     let mut no_display = false;
+    let mut hidden = false;
     let mut in_desktop_entry = false;
 
     for line in content.lines() {
@@ -76,6 +86,9 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
                 .collect();
         } else if line == "NoDisplay=true" {
             no_display = true;
+        } else if line == "Hidden=true" {
+            no_display = true;
+            hidden = true;
         }
     }
 
@@ -90,27 +103,18 @@ pub fn parse(path: &std::path::Path) -> Option<DesktopEntry> {
         icon: icon.unwrap_or_default(),
         mime_types,
         no_display,
+        hidden,
     })
 }
 
-/// Finds a .desktop file by its ID (e.g. "org.mozilla.firefox.desktop")
-/// by searching the standard applications directories.
+/// Finds a .desktop file by its ID (e.g. "org.mozilla.firefox.desktop") in the
+/// folders browsers are looked for in.
 pub fn find_by_id(id: &str) -> Option<DesktopEntry> {
-    let search_dirs = [
-        dirs::data_dir().map(|d| d.join("applications")),
-        Some(std::path::PathBuf::from("/usr/share/applications")),
-        Some(std::path::PathBuf::from("/usr/local/share/applications")),
-        dirs::home_dir().map(|d| d.join(".local/share/flatpak/exports/share/applications")),
-        Some(std::path::PathBuf::from("/var/lib/flatpak/exports/share/applications")),
-    ];
-
-    for dir in search_dirs.into_iter().flatten() {
-        let path = dir.join(id);
-        if let Some(entry) = parse(&path) {
-            return Some(entry);
-        }
-    }
-    None
+    crate::browser::desktop_dirs()
+        .into_iter()
+        .map(|dir| dir.join(id))
+        .find(|path| std::fs::read_to_string(path).is_ok())
+        .and_then(|path| parse(&path))
 }
 
 #[cfg(test)]
