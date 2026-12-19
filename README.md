@@ -60,9 +60,9 @@ When more than one rule matches, the one nearest the top of the list wins. A new
 can tell that a rule above would take its links, in which case it goes just above that rule. The arrows on the Rules
 tab move rules up and down.
 
-A rule can also say "Always show picker" for a site, so that you choose each time even when links no rule matches go
-straight to a browser. Suspending rules on the Rules tab shows the picker for every link, even when you chose a
-browser for links no rule matches, until you turn them back on. The same tab exports your rules and settings to a
+A rule can also say "Always show picker" for a site, so that you choose each time even when a browser is set under
+"When no rule matches". Suspending rules on the Rules tab shows the picker for every link, even when you chose a
+browser under "When no rule matches", until you turn them back on. The same tab exports your rules and settings to a
 file, and imports a file in place of them.
 
 ## Tracking links
@@ -128,7 +128,7 @@ default and tells you which. If there is no other browser it can use, it tells y
 older Silo, it does this itself: it brings back the browser you had before if it is still installed, and otherwise
 tells you to choose one.
 
-Silo removes the program, its app menu entry and icon, and the Firefox extension's helper. It takes the lines naming
+Silo removes the program, its app menu entry, its icon and the Firefox extension's helper. It takes the lines naming
 Silo out of your `mimeapps.list`, and removes its settings unless you chose to keep them. Anything it can't change or
 remove, it names.
 
